@@ -786,7 +786,11 @@ def reset_book_cache(book_title, root_folder):
     if os.path.exists(state_file):
         os.remove(state_file)
 
-tab_main, tab_nomap = st.tabs(["📚 Re-Proofreader Pipeline", "🛠️ Fix 'No Map' Books"])
+tab_main, tab_nomap, tab_single = st.tabs([
+    "📚 Re-Proofreader Pipeline",
+    "🛠️ Fix 'No Map' Books",
+    "🎯 Single Page Fixer"
+])
 
 with tab_nomap:
     st.subheader("🛠️ One-Stop 'No Map' Recovery (Page 02 + Page 03 Consolidated)")
@@ -1125,6 +1129,242 @@ with tab_nomap:
                         st.rerun()
                     except Exception as e:
                         st.error(f"Upload failed: {e}")
+
+with tab_single:
+    st.subheader("🎯 Targeted Single-Page Proofreader")
+    st.caption("Paste a Bahai.works URL (optionally with `#pg651`), pick specific printed page(s) to OCR, review/edit the text, and upload a surgical update.")
+
+    c_url, c_fetch = st.columns([4, 1])
+    with c_url:
+        sp_url_input = st.text_input(
+            "Bahai.works Page URL or Title",
+            placeholder="https://bahai.works/Bah%C3%A1%E2%80%99%C3%AD_World/Volume_18/Hasan_Balyuzi#pg651",
+            key="sp_url_input"
+        )
+    with c_fetch:
+        st.write("")
+        st.write("")
+        sp_fetch_clicked = st.button("🔍 Fetch Wiki Page", type="primary", width="stretch")
+
+    if sp_fetch_clicked:
+        raw_val = sp_url_input.strip()
+        if not raw_val:
+            st.error("Please enter a Bahai.works URL or page title.")
+        else:
+            url_part, _, fragment = raw_val.partition("#")
+            if "bahai.works/" in url_part:
+                url_part = url_part.split("bahai.works/")[-1]
+            url_part = url_part.split("?")[0]
+            wiki_title = unquote(url_part).replace("_", " ").strip("/")
+            anchor_hint = re.sub(r'^pg', '', unquote(fragment).strip(), flags=re.IGNORECASE)
+
+            with st.spinner(f"🔍 Fetching `{wiki_title}`..."):
+                raw_wt, err = fetch_wikitext(wiki_title, session=session)
+                if err or not raw_wt:
+                    st.error(f"❌ Failed to fetch `{wiki_title}`: {err or 'Empty page'}")
+                else:
+                    norm_wt = normalize_page_templates(raw_wt, session)
+                    parsed_pages = parse_page_tags_with_slices(norm_wt)
+                    if not parsed_pages:
+                        st.error(f"❌ No `{{{{page|...|file=...|page=...}}}}` tags found on `{wiki_title}`.")
+                    else:
+                        first_pdf_name = parsed_pages[0]["filename"]
+                        guessed_pdf = find_local_pdf(first_pdf_name, input_folder) or ""
+
+                        st.session_state["sp_wiki_title"] = wiki_title
+                        st.session_state["sp_wikitext"] = norm_wt
+                        st.session_state["sp_parsed_pages"] = parsed_pages
+                        st.session_state["sp_pdf_filename"] = first_pdf_name
+                        st.session_state["sp_pdf_path_input"] = guessed_pdf
+                        st.session_state["sp_ocr_results"] = {}
+
+                        matching_defaults = [
+                            f"Page {p['label']} (PDF p.{p['pdf_num']})"
+                            for p in parsed_pages
+                            if anchor_hint and p["label"].lower() == anchor_hint.lower()
+                        ]
+                        st.session_state["sp_selected_options"] = matching_defaults
+                        st.rerun()
+
+    if "sp_parsed_pages" in st.session_state:
+        sp_wiki_title = st.session_state["sp_wiki_title"]
+        sp_wikitext = st.session_state["sp_wikitext"]
+        sp_parsed_pages = st.session_state["sp_parsed_pages"]
+        sp_pdf_filename = st.session_state["sp_pdf_filename"]
+
+        st.success(f"📄 Loaded **{sp_wiki_title}** — `{len(sp_parsed_pages)}` page tag(s) found (`{sp_pdf_filename}`)")
+
+        with st.expander("📋 Overview of All Page Tags on This Wiki Page", expanded=False):
+            overview_rows = [
+                {
+                    "Printed Label": p["label"],
+                    "PDF Page": p["pdf_num"],
+                    "Current Chars": len(p["current_text"]),
+                    "Preview": (p["current_text"][:100] + "...") if len(p["current_text"]) > 100 else (p["current_text"] or "⚠️ EMPTY")
+                }
+                for p in sp_parsed_pages
+            ]
+            st.dataframe(overview_rows, width="stretch", hide_index=True)
+
+        option_map = {
+            f"Page {p['label']} (PDF p.{p['pdf_num']})": p
+            for p in sp_parsed_pages
+        }
+
+        c_sel, c_pdf = st.columns([2, 3])
+        with c_sel:
+            selected_labels = st.multiselect(
+                "1. Select Target Page(s) to Proofread",
+                options=list(option_map.keys()),
+                key="sp_selected_options"
+            )
+        with c_pdf:
+            sp_pdf_path = st.text_input(
+                f"2. Local PDF Path (`{sp_pdf_filename}`)",
+                placeholder="/path/to/BW_Volume18.pdf",
+                key="sp_pdf_path_input"
+            ).strip().strip('"').strip("'")
+
+        c_opt1, c_opt2, c_run = st.columns([1.5, 1.5, 2])
+        with c_opt1:
+            sp_clean_seam = st.checkbox("Clean page break seams", value=True, key="sp_clean_seam")
+        with c_opt2:
+            sp_update_ps1 = st.checkbox("Ensure {{ps|1}} in header", value=True, key="sp_update_ps1")
+        with c_run:
+            run_sp_ocr = st.button(
+                f"🤖 Run OCR ({ocr_strategy}) on {len(selected_labels)} Page(s)",
+                type="primary",
+                width="stretch",
+                disabled=(len(selected_labels) == 0)
+            )
+
+        if run_sp_ocr:
+            if not sp_pdf_path or not os.path.isfile(sp_pdf_path):
+                st.error(f"❌ Local PDF not found at: `{sp_pdf_path}`")
+            else:
+                selected_infos = [option_map[lbl] for lbl in selected_labels]
+                temp_sp_path = os.path.join(CACHE_DIR, f"temp_single_page_{int(time.time())}.json")
+                sp_results = {}
+                sp_logs = []
+
+                title_parts = sp_wiki_title.rsplit("/", 1)
+                sp_book_title = title_parts[0] if len(title_parts) == 2 else sp_wiki_title
+                sp_chapter_title = title_parts[-1]
+
+                with st.spinner(f"🤖 Running {ocr_strategy} OCR on {len(selected_infos)} page(s)..."):
+                    try:
+                        with fitz.open(sp_pdf_path) as pdf_doc:
+                            for p_info in selected_infos:
+                                process_single_page(
+                                    p_info["pdf_num"],
+                                    pdf_doc,
+                                    ocr_strategy,
+                                    temp_sp_path,
+                                    sp_results,
+                                    sp_logs,
+                                    book_title=sp_book_title,
+                                    chapter_title=sp_chapter_title
+                                )
+                    finally:
+                        if os.path.exists(temp_sp_path):
+                            os.remove(temp_sp_path)
+
+                fatal_logs = [m for m in sp_logs if "FATAL_RATE_LIMIT" in m]
+                if fatal_logs:
+                    st.error(f"❌ OCR failed: `{fatal_logs[0]}`")
+                else:
+                    if "sp_ocr_results" not in st.session_state:
+                        st.session_state["sp_ocr_results"] = {}
+                    for p_info in selected_infos:
+                        p_key = str(p_info["pdf_num"])
+                        ocr_text = sp_results.get(p_key, "")
+                        st.session_state["sp_ocr_results"][p_key] = ocr_text
+                        st.session_state[f"sp_edit_{p_key}"] = ocr_text
+                    if sp_logs:
+                        st.session_state["sp_last_logs"] = sp_logs
+                    st.rerun()
+
+        if st.session_state.get("sp_last_logs"):
+            with st.expander("📝 OCR Worker Log", expanded=False):
+                st.code("\n".join(st.session_state["sp_last_logs"]), language="text")
+
+        # --- Review, Edit & Surgical Upload ---
+        ocr_results_map = st.session_state.get("sp_ocr_results", {})
+        ready_infos = [
+            option_map[lbl]
+            for lbl in selected_labels
+            if str(option_map[lbl]["pdf_num"]) in ocr_results_map
+        ]
+
+        if ready_infos:
+            st.divider()
+            st.markdown("#### 3. Review, Edit & Upload")
+            st.caption("Edit the OCR text below if needed (for example, trim off the start of the next article if this page ends mid-page).")
+
+            edited_texts = {}
+            for p_info in ready_infos:
+                p_key = str(p_info["pdf_num"])
+                st.markdown(f"**Page {p_info['label']}** (`{p_info['tag_str']}`)")
+                col_old, col_new = st.columns(2)
+                with col_old:
+                    st.text_area(
+                        "Current Wiki Text",
+                        value=p_info["current_text"] or "(empty)",
+                        height=280,
+                        disabled=True,
+                        key=f"sp_old_{p_key}"
+                    )
+                with col_new:
+                    edited_texts[p_key] = st.text_area(
+                        "New Proofread Text (Editable)",
+                        height=280,
+                        key=f"sp_edit_{p_key}"
+                    )
+
+            # Build stitched preview using the latest edits
+            preview_wikitext = sp_wikitext
+            splice_err = None
+            for p_info in ready_infos:
+                p_key = str(p_info["pdf_num"])
+                preview_wikitext, splice_err = splice_single_page_content(
+                    preview_wikitext,
+                    p_info["label"],
+                    p_info["pdf_num"],
+                    edited_texts[p_key],
+                    clean_seam=sp_clean_seam
+                )
+                if splice_err:
+                    break
+
+            if splice_err:
+                st.error(f"❌ Splice error: {splice_err}")
+            else:
+                if sp_update_ps1:
+                    preview_wikitext = update_header_ps_tag(preview_wikitext)
+
+                with st.expander("👀 Preview Stitched Context Around Edited Page(s)", expanded=True):
+                    for p_info in ready_infos:
+                        idx_pos = preview_wikitext.find(p_info["tag_str"])
+                        if idx_pos != -1:
+                            start_ctx = max(0, idx_pos - 200)
+                            end_ctx = min(len(preview_wikitext), idx_pos + len(p_info["tag_str"]) + len(edited_texts[str(p_info["pdf_num"])]) + 200)
+                            st.code(preview_wikitext[start_ctx:end_ctx], language="text")
+
+                page_list_str = ", ".join(p["label"] for p in ready_infos)
+                if st.button(f"🚀 Upload Surgical Update (Page {page_list_str}) to Bahai.works", type="primary", width="stretch"):
+                    summary = f"Targeted Proofread: Page {page_list_str}"
+                    try:
+                        with st.spinner(f"🚀 Uploading `{sp_wiki_title}`..."):
+                            res = upload_to_bahaiworks(sp_wiki_title, preview_wikitext, summary, session=session)
+                        if res.get("edit", {}).get("result") == "Success":
+                            st.success(f"✅ Successfully uploaded `{sp_wiki_title}` ({summary})!")
+                            st.session_state["sp_wikitext"] = preview_wikitext
+                            st.session_state["sp_parsed_pages"] = parse_page_tags_with_slices(preview_wikitext)
+                            st.session_state["sp_ocr_results"] = {}
+                        else:
+                            st.error(f"❌ Upload rejected: {res}")
+                    except Exception as e:
+                        st.error(f"❌ Upload failed: {e}")
 
 with tab_main:
     col_input, col_add_btn = st.columns([4, 1])
