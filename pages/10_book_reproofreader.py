@@ -307,6 +307,108 @@ def has_ps1_tag(wikitext):
         return False
     return bool(re.search(r'\{\{\s*ps\s*\|\s*1\s*\}\}', wikitext, re.IGNORECASE))
 
+def parse_page_tags_with_slices(wikitext):
+    """Parses all {{page|...}} tags in wikitext along with their current text slices."""
+    tag_matches = list(re.finditer(r'\{\{page\|(.*?)\}\}', wikitext, re.IGNORECASE | re.DOTALL))
+    pages = []
+    for idx, m in enumerate(tag_matches):
+        params = m.group(1)
+        label = params.split('|')[0].strip()
+        file_m = re.search(r'file\s*=\s*([^|}\n]+)', params, re.IGNORECASE)
+        page_m = re.search(r'page\s*=\s*(\d+)', params, re.IGNORECASE)
+        if not (file_m and page_m):
+            continue
+
+        slice_start = m.end()
+        if idx + 1 < len(tag_matches):
+            slice_end = tag_matches[idx + 1].start()
+            raw_slice = wikitext[slice_start:slice_end]
+        else:
+            raw_slice = wikitext[slice_start:]
+            footer_m = re.search(
+                r'(\n?\s*(?:__(?:NO)?TOC__|\[\[Category:[^\]]+\]\])\s*)+$',
+                raw_slice,
+                re.IGNORECASE
+            )
+            if footer_m:
+                raw_slice = raw_slice[:footer_m.start()]
+
+        clean_slice = re.sub(r'\{\{ocr.*?\}\}\n?', '', raw_slice, flags=re.IGNORECASE).strip()
+        pages.append({
+            "label": label,
+            "filename": file_m.group(1).strip(),
+            "pdf_num": int(page_m.group(1)),
+            "tag_str": m.group(0),
+            "current_text": clean_slice,
+        })
+    return pages
+
+def splice_single_page_content(wikitext, page_label, pdf_page_num, new_content, clean_seam=True):
+    """
+    Surgically replaces only the content belonging to a single {{page|LABEL|...|page=PDF_NUM}} tag.
+    Preserves trailing __NOTOC__ / categories on the last page and optionally cleans seams only around this tag.
+    """
+    tag_pattern = re.compile(
+        r'\{\{page\s*\|\s*' + re.escape(str(page_label)) + r'\b[^}]*?page\s*=\s*' + re.escape(str(pdf_page_num)) + r'\b[^}]*\}\}',
+        re.IGNORECASE | re.DOTALL
+    )
+    match = tag_pattern.search(wikitext)
+    if not match:
+        return None, f"Could not find {{{{page|{page_label}|...|page={pdf_page_num}}}}} in wikitext."
+
+    before_tag = wikitext[:match.start()]
+    tag_str = match.group(0)
+    content_start_pos = match.end()
+
+    # Preserve {{BN_header_...}} immediately after the page tag if present
+    preserved_after_tag = ""
+    bn_match = re.match(r'^\s*\{\{BN_header_.*?\}\}', wikitext[content_start_pos:], re.DOTALL | re.IGNORECASE)
+    if bn_match:
+        preserved_after_tag = bn_match.group(0)
+        content_start_pos += bn_match.end()
+
+    # Determine end of this page's slice
+    next_page_match = re.search(r'\{\{page\s*\|', wikitext[content_start_pos:], re.IGNORECASE)
+    if next_page_match:
+        content_end_pos = content_start_pos + next_page_match.start()
+    else:
+        tail_text = wikitext[content_start_pos:]
+        footer_match = re.search(
+            r'(\n?\s*(?:__(?:NO)?TOC__|\[\[Category:[^\]]+\]\])\s*)+$',
+            tail_text,
+            re.IGNORECASE
+        )
+        content_end_pos = content_start_pos + footer_match.start() if footer_match else len(wikitext)
+
+    after_slice = wikitext[content_end_pos:]
+    new_text = new_content.strip()
+
+    # Optional surgical seam cleanup at the start & end boundaries of this page
+    joiner = "\n"
+    sep_after = "\n" if after_slice and not after_slice.startswith("\n") else ""
+
+    if clean_seam and new_text and not preserved_after_tag:
+        hyphen_before = re.search(r'([a-zA-Z]+)-\s*\n\s*$', before_tag)
+        word_after = re.match(r'^([a-z]+)', new_text)
+        if hyphen_before and word_after:
+            before_tag = before_tag[:hyphen_before.start()]
+            new_text = hyphen_before.group(1) + new_text
+            joiner = ""
+        elif not re.match(r'^[{\|!=*#]', new_text):
+            joiner = ""
+
+        # If this page ends with a hyphenated word continuing onto the next {{page|...}}
+        if next_page_match:
+            hyphen_end = re.search(r'([a-zA-Z]+)-\s*$', new_text)
+            next_seam = re.match(r'^(\s*\{\{page\|[^}]+\}\})\s*([a-z]+)', after_slice, re.IGNORECASE)
+            if hyphen_end and next_seam:
+                new_text = new_text[:hyphen_end.start()]
+                after_slice = next_seam.group(1).lstrip() + hyphen_end.group(1) + after_slice[next_seam.end(1):].lstrip()
+                sep_after = ""
+
+    updated = before_tag + tag_str + preserved_after_tag + joiner + new_text + sep_after + after_slice
+    return updated, None
+
 def build_sequential_route_map(subpages, session, input_folder):
     route_map = {}
     master_pdf_filename = None
