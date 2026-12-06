@@ -453,6 +453,34 @@ def cleanup_page_seams(wikitext):
     
     return wikitext
 
+def _wrap_spam_url_in_nowiki(content, blocked_text):
+    """Wraps URLs matching a MediaWiki spam-filter trigger in <nowiki> tags."""
+    tokens = [t.strip() for t in re.split(r'[\s,]+', blocked_text.strip()) if t.strip()]
+    updated = content
+
+    for token in tokens:
+        url_pattern = re.compile(
+            r'(<nowiki>.*?</nowiki>)|(https?://[^\s\[\]<>"\'{}|]*' + re.escape(token) + r'[^\s\[\]<>"\'{}|]*)',
+            re.IGNORECASE | re.DOTALL
+        )
+        candidate = url_pattern.sub(
+            lambda m: m.group(1) if m.group(1) else f"<nowiki>{m.group(2)}</nowiki>",
+            updated
+        )
+        if candidate == updated:
+            # Fallback for protocol-relative or bare domains
+            bare_pattern = re.compile(
+                r'(<nowiki>.*?</nowiki>)|([^\s\[\]<>"\'{}|]*' + re.escape(token) + r'[^\s\[\]<>"\'{}|]*)',
+                re.IGNORECASE | re.DOTALL
+            )
+            candidate = bare_pattern.sub(
+                lambda m: m.group(1) if m.group(1) else f"<nowiki>{m.group(2)}</nowiki>",
+                updated
+            )
+        updated = candidate
+
+    return updated
+
 def upload_to_bahaiworks(title, content, summary="Bot upload", check_exists=False, session=None):
     """
     Uploads text to a specific page on bahai.works.
@@ -475,7 +503,9 @@ def upload_to_bahaiworks(title, content, summary="Bot upload", check_exists=Fals
             if page_exists(session, title):
                 raise FileExistsError(f"Page '{title}' already exists on bahai.works. Operation aborted.")
         
-        for attempt in range(4):
+        attempt = 0
+        spam_fixes = 0
+        while attempt < 4:
             csrf_token = get_csrf_token(session, force_refresh=(attempt > 0))
             create_params = {
                 'action': 'edit',
@@ -488,22 +518,46 @@ def upload_to_bahaiworks(title, content, summary="Bot upload", check_exists=Fals
             }
             response = session.post(API_URL, data=create_params, timeout=30)
             if response.status_code == 429:
-                time.sleep(3 * (attempt + 1))
+                attempt += 1
+                time.sleep(3 * attempt)
                 continue
 
             data = response.json()
 
+            # Handle spam filter blocks returned under 'edit'
+            edit_spam = data.get('edit', {}).get('spamblacklist')
+            if edit_spam and spam_fixes < 15:
+                new_content = _wrap_spam_url_in_nowiki(content, str(edit_spam))
+                if new_content != content:
+                    content = new_content
+                    spam_fixes += 1
+                    continue
+
             if 'error' in data:
                 err_code = data['error'].get('code', '')
                 err_info = data['error'].get('info', '')
+
+                # Handle spam filter blocks returned under 'error'
+                spam_match = re.search(r'triggered our spam filter:\s*(.+)', err_info, re.IGNORECASE)
+                if (err_code == 'spamblacklist' or spam_match) and spam_fixes < 15:
+                    blocked_text = spam_match.group(1).strip() if spam_match else ''
+                    if blocked_text:
+                        new_content = _wrap_spam_url_in_nowiki(content, blocked_text)
+                        if new_content != content:
+                            content = new_content
+                            spam_fixes += 1
+                            continue
+
                 if err_code == 'badtoken' and attempt < 3:
+                    attempt += 1
                     continue
                 if (
                     err_code in ('ratelimited', 'maxlag', 'readonly')
                     or 'DBQueryError' in err_code
                     or 'DBQueryError' in err_info
                 ) and attempt < 3:
-                    time.sleep(2 * (attempt + 1))
+                    attempt += 1
+                    time.sleep(2 * attempt)
                     continue
                 raise Exception(err_info)
                 
