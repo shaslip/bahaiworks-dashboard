@@ -10,3 +10,4 @@ automation_state.json
 book_sweeper_queue.json
 category_sweeper_state.json
 service_account.json
+transcription_tmp/

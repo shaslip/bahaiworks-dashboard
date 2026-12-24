@@ -1,7 +1,8 @@
 import os
 import json
 import typing_extensions as typing
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 from dotenv import load_dotenv
 
 # Load API Key
@@ -11,7 +12,7 @@ api_key = os.getenv("GEMINI_API_KEY")
 if not api_key:
     raise ValueError("GEMINI_API_KEY not found in .env file")
 
-genai.configure(api_key=api_key)
+_client = genai.Client(api_key=api_key)
 
 # Define the response schema using strict typing
 class EvaluationResult(typing.TypedDict):
@@ -25,8 +26,6 @@ def evaluate_document(images):
     Sends images to Gemini 3 Flash Preview for analysis.
     Returns a dictionary matching the EvaluationResult schema.
     """
-    model = genai.GenerativeModel('gemini-3-flash-preview')
-
     prompt = """
     You are an expert Historian and Archivist for 'Bahai.works', a repository of primary source materials. 
     Review these document pages. Your task is to prioritize them based on their value to **academic researchers**.
@@ -48,9 +47,10 @@ def evaluate_document(images):
         content = [prompt] + images
 
         # Generate response with forced JSON schema
-        response = model.generate_content(
-            content,
-            generation_config=genai.GenerationConfig(
+        response = _client.models.generate_content(
+            model='gemini-3-flash-preview',
+            contents=content,
+            config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=EvaluationResult
             )
@@ -70,8 +70,6 @@ def translate_summary(text: str, target_language: str = "German") -> str:
     if not text:
         return ""
         
-    model = genai.GenerativeModel('gemini-3-flash-preview')
-
     prompt = f"""
     You are an expert translator for an academic archive (Bahai.works).
     Translate the following English summary into formal, encyclopedic {target_language}.
@@ -84,8 +82,11 @@ def translate_summary(text: str, target_language: str = "German") -> str:
     """
 
     try:
-        response = model.generate_content(prompt)
-        return response.text.strip()
+        response = _client.models.generate_content(
+            model='gemini-3-flash-preview',
+            contents=prompt
+        )
+        return (response.text or "").strip()
     except Exception as e:
         print(f"Translation Error: {e}")
         return text # Fallback to original

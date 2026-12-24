@@ -7,7 +7,6 @@ import tempfile
 import requests
 import concurrent.futures
 from urllib.parse import urlparse
-import google.generativeai as genai
 
 # --- Path Setup ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -21,7 +20,7 @@ from src.mediawiki_uploader import (
     upload_file_binary,
     get_csrf_token,
 )
-from src.gemini_processor import MODEL_NAME, check_fatal_rate_limit
+from src.gemini_processor import MODEL_NAME, check_fatal_rate_limit, get_gemini_client
 
 MEDIA_API_URL = "https://bahai.media/api.php"
 
@@ -103,7 +102,7 @@ def sanitize_filename(text, max_length=55):
 def generate_filename_with_gemini(caption):
     """Uses Gemini to generate a descriptive filename base (without extension) from a caption."""
     try:
-        model = genai.GenerativeModel(MODEL_NAME)
+        client = get_gemini_client()
         prompt = f"""
         Your task is to create a concise, descriptive, and clean filename from an image caption.
 
@@ -127,8 +126,8 @@ def generate_filename_with_gemini(caption):
         Caption: "{caption}"
         Filename:
         """
-        response = model.generate_content(prompt)
-        ai_filename = response.text.strip().replace(' ', '_')
+        response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+        ai_filename = (response.text or "").strip().replace(' ', '_')
         return sanitize_filename(ai_filename)
     except Exception as e:
         check_fatal_rate_limit(e)

@@ -3,6 +3,7 @@ import re
 import time
 import requests
 import threading
+from urllib.parse import quote
 from requests.adapters import HTTPAdapter
 from dotenv import load_dotenv
 
@@ -10,6 +11,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 API_URL = 'https://bahai.works/api.php'
+MEDIA_API_URL = 'https://bahai.media/api.php'
+WIKI_API_URLS = {
+    'bahaiworks': API_URL,
+    'bahaimedia': MEDIA_API_URL,
+}
+WIKI_PUBLIC_BASE_URLS = {
+    'bahaiworks': 'https://bahai.works',
+    'bahaimedia': 'https://bahai.media',
+}
 WORKS_USER = os.getenv("WORKS_WIKI_USERNAME")
 WORKS_PASS = os.getenv("WORKS_WIKI_PASSWORD")
 MEDIA_USER = os.getenv("MEDIA_WIKI_USERNAME")
@@ -230,9 +240,10 @@ def get_image_url(title, session=None, api_url=API_URL):
         
     return None
 
-def upload_to_mediawiki(title, content, summary="Bot upload", check_exists=False, session=None, api_url=API_URL):
+def upload_to_mediawiki(title, content, summary="Bot upload", check_exists=False, session=None, api_url=API_URL, mark_bot=True):
     """
     Generic upload function supporting dynamic API URLs.
+    Includes spam-filter <nowiki> recovery and token/rate-limit retries.
     """
     local_session = False
     if session is None:
@@ -240,31 +251,59 @@ def upload_to_mediawiki(title, content, summary="Bot upload", check_exists=False
         local_session = True
     
     try:
-        csrf_token = get_csrf_token(session, api_url=api_url)
-        
-        create_params = {
-            'action': 'edit',
-            'title': title,
-            'text': content,
-            'summary': summary,
-            'token': csrf_token,
-            'format': 'json'
-        }
-        
-        for attempt in range(5):
-            response = session.post(api_url, data=create_params)
+        attempt = 0
+        spam_fixes = 0
+        while attempt < 5:
+            csrf_token = get_csrf_token(session, api_url=api_url, force_refresh=(attempt > 0))
+            create_params = {
+                'action': 'edit',
+                'title': title,
+                'text': content,
+                'summary': summary,
+                'token': csrf_token,
+                'format': 'json'
+            }
+            if mark_bot:
+                create_params['bot'] = '1'
+
+            response = session.post(api_url, data=create_params, timeout=35)
             if response.status_code == 429:
-                time.sleep(5 * (attempt + 1))
+                attempt += 1
+                time.sleep(5 * attempt)
                 continue
                 
             data = response.json()
+
+            # Handle spam filter blocks returned under 'edit'
+            edit_spam = data.get('edit', {}).get('spamblacklist')
+            if edit_spam and spam_fixes < 10:
+                new_content = _wrap_spam_url_in_nowiki(content, str(edit_spam))
+                if new_content != content:
+                    content = new_content
+                    spam_fixes += 1
+                    continue
             
             # 1. Check for standard top-level errors
             if 'error' in data:
-                if data['error'].get('code') == 'ratelimited':
-                    time.sleep(5 * (attempt + 1))
+                err_code = data['error'].get('code', '')
+                err_info = data['error'].get('info', '')
+                spam_match = re.search(r'triggered our spam filter:\s*(.+)', err_info, re.IGNORECASE)
+                if (err_code == 'spamblacklist' or spam_match) and spam_fixes < 10:
+                    blocked_text = spam_match.group(1).strip() if spam_match else ''
+                    if blocked_text:
+                        new_content = _wrap_spam_url_in_nowiki(content, blocked_text)
+                        if new_content != content:
+                            content = new_content
+                            spam_fixes += 1
+                            continue
+                if err_code == 'badtoken' and attempt < 4:
+                    attempt += 1
                     continue
-                raise Exception(data['error']['info'])
+                if err_code in ('ratelimited', 'maxlag', 'readonly') and attempt < 4:
+                    attempt += 1
+                    time.sleep(5 * attempt)
+                    continue
+                raise Exception(err_info)
                 
             # 2. Check for silent edit failures (Abuse filters, Captchas, Token mismatches)
             if 'edit' in data and data['edit'].get('result') != 'Success':
@@ -856,3 +895,318 @@ def delete_page(title, reason="Bot delete", session=None, api_url=API_URL):
     finally:
         if local_session:
             session.close()
+
+
+# ==============================================================================
+# EXTENDED DUAL-WIKI QUERY & TRANSCRIPTION HELPERS
+# ==============================================================================
+
+def _wiki_site_from_api_url(api_url):
+    return "bahaimedia" if "bahai.media" in str(api_url or "") else "bahaiworks"
+
+
+def build_wiki_page_url(wiki_site, title):
+    base = WIKI_PUBLIC_BASE_URLS[wiki_site]
+    clean_title = str(title or "").strip().replace(" ", "_")
+    encoded = quote(clean_title, safe=":/(),-._~'")
+    return f"{base}/{encoded}"
+
+
+def build_wiki_diff_url(wiki_site, title, rev_id, old_rev_id=None):
+    if not rev_id:
+        return None
+    base = WIKI_PUBLIC_BASE_URLS[wiki_site]
+    clean_title = quote(str(title or "").strip().replace(" ", "_"), safe=":/(),-._~'")
+    prev_part = str(old_rev_id) if old_rev_id else "prev"
+    return f"{base}/index.php?title={clean_title}&diff={int(rev_id)}&oldid={prev_part}"
+
+
+def verify_bot_login(wiki_site):
+    """Tests .env bot login & edit permissions for 'bahaiworks' or 'bahaimedia'."""
+    api_url = WIKI_API_URLS[wiki_site]
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": "BahaiWorksBot/1.0"})
+    try:
+        get_csrf_token(sess, api_url=api_url, force_refresh=True)
+        resp = sess.get(
+            api_url,
+            params={"action": "query", "meta": "userinfo", "uiprop": "groups|rights", "format": "json"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        uinfo = resp.json().get("query", {}).get("userinfo", {}) or {}
+        if "anon" in uinfo:
+            raise PermissionError(f"Session on {WIKI_PUBLIC_BASE_URLS[wiki_site]} remained anonymous.")
+        rights = [str(r) for r in (uinfo.get("rights") or [])]
+        groups = [str(g) for g in (uinfo.get("groups") or [])]
+        return {
+            "ok": "edit" in rights,
+            "wiki_site": wiki_site,
+            "verified_username": str(uinfo.get("name") or ""),
+            "is_bot_group": "bot" in groups,
+            "can_create_page": "createpage" in rights,
+        }
+    finally:
+        sess.close()
+
+
+def _extract_imageinfo_dict(pdata):
+    ii_list = pdata.get("imageinfo") or []
+    if not ii_list:
+        return None
+    ii = ii_list[0]
+    duration = ii.get("duration")
+    if duration is None:
+        for m_entry in (ii.get("metadata") or []):
+            if isinstance(m_entry, dict) and m_entry.get("name") == "playtime_seconds":
+                try:
+                    duration = float(m_entry.get("value"))
+                except (TypeError, ValueError):
+                    pass
+                break
+    return {
+        "url": ii.get("url"),
+        "description_url": ii.get("descriptionurl"),
+        "size_bytes": int(ii["size"]) if ii.get("size") is not None else None,
+        "mime": str(ii.get("mime") or ""),
+        "duration_sec": float(duration) if duration is not None else None,
+        "repository": pdata.get("imagerepository"),
+    }
+
+
+def fetch_page_info(title, api_url=API_URL, include_imageinfo=False, session=None):
+    """Fetches a page's latest revision (rev_id, timestamp, wikitext) and optional imageinfo."""
+    wiki_site = _wiki_site_from_api_url(api_url)
+    params = {
+        "action": "query",
+        "titles": str(title or "").strip(),
+        "prop": "revisions|imageinfo" if include_imageinfo else "revisions",
+        "rvprop": "ids|timestamp|content",
+        "rvslots": "main",
+        "redirects": "1",
+        "format": "json",
+    }
+    if include_imageinfo:
+        params["iiprop"] = "url|size|mime|metadata"
+
+    local_sess = session is None
+    sess = session or requests.Session()
+    try:
+        resp = sess.get(api_url, params=params, headers={"User-Agent": "BahaiWorksBot/1.0"}, timeout=20)
+        resp.raise_for_status()
+        pages = (resp.json().get("query") or {}).get("pages") or {}
+        for pid, pdata in pages.items():
+            canonical_title = str(pdata.get("title") or title).replace("_", " ").strip()
+            exists = int(pid) > 0 and "missing" not in pdata
+            revs = pdata.get("revisions") or []
+            rev_id = revs[0].get("revid") if revs else None
+            rev_ts = revs[0].get("timestamp") if revs else None
+            wikitext = ((revs[0].get("slots") or {}).get("main") or {}).get("*") if revs else None
+            return {
+                "wiki_site": wiki_site,
+                "exists": exists,
+                "page_id": int(pid) if int(pid) > 0 else None,
+                "title": canonical_title,
+                "page_url": build_wiki_page_url(wiki_site, canonical_title),
+                "rev_id": int(rev_id) if rev_id is not None else None,
+                "rev_timestamp": rev_ts,
+                "wikitext": wikitext,
+                "imageinfo": _extract_imageinfo_dict(pdata),
+            }
+        raise LookupError(f"Empty MediaWiki API response for '{title}' on {wiki_site}.")
+    finally:
+        if local_sess:
+            sess.close()
+
+
+
+def fetch_pages_info_batch(
+    titles,
+    api_url=API_URL,
+    include_imageinfo=False,
+    include_categories=False,
+    include_content=True,
+    session=None,
+):
+    """Fetches up to 50 titles per MediaWiki API call, keyed by normalized & original title."""
+    out = {}
+    unique = [str(t).strip() for t in dict.fromkeys(titles) if str(t).strip()]
+    if not unique:
+        return out
+
+    props = ["revisions"]
+    if include_imageinfo:
+        props.append("imageinfo")
+    if include_categories:
+        props.append("categories")
+
+    local_sess = session is None
+    sess = session or requests.Session()
+    try:
+        for i in range(0, len(unique), 50):
+            chunk = unique[i : i + 50]
+            params = {
+                "action": "query",
+                "titles": "|".join(chunk),
+                "prop": "|".join(props),
+                "rvprop": "ids|content" if include_content else "ids",
+                "rvslots": "main",
+                "redirects": "1",
+                "format": "json",
+            }
+            if include_imageinfo:
+                params["iiprop"] = "url|size|mime|metadata"
+            if include_categories:
+                params["cllimit"] = "max"
+
+            resp = sess.get(api_url, params=params, headers={"User-Agent": "BahaiWorksBot/1.0"}, timeout=25)
+            resp.raise_for_status()
+            qdata = resp.json().get("query") or {}
+
+            norm_to_orig = {}
+            for nm in (qdata.get("normalized") or []):
+                norm_to_orig.setdefault(nm["to"], []).append(nm["from"])
+            redir_to_from = {}
+            for rd in (qdata.get("redirects") or []):
+                redir_to_from.setdefault(rd["to"], []).append(rd["from"])
+
+            for pid, pdata in (qdata.get("pages") or {}).items():
+                canon_t = str(pdata.get("title") or "").replace("_", " ").strip()
+                exists = int(pid) > 0 and "missing" not in pdata
+                revs = pdata.get("revisions") or []
+                rev_id = int(revs[0]["revid"]) if (revs and revs[0].get("revid")) else None
+                wikitext = ((revs[0].get("slots") or {}).get("main") or {}).get("*") if (revs and include_content) else None
+                cats = [str(c.get("title") or "") for c in (pdata.get("categories") or []) if c.get("title")]
+
+                rec = {
+                    "exists": exists,
+                    "title": canon_t,
+                    "rev_id": rev_id,
+                    "wikitext": wikitext,
+                    "categories": cats,
+                    "imageinfo": _extract_imageinfo_dict(pdata) or {},
+                }
+                keys_to_bind = {canon_t}
+                for r_from in redir_to_from.get(canon_t, []):
+                    keys_to_bind.add(r_from)
+                    for n_from in norm_to_orig.get(r_from, []):
+                        keys_to_bind.add(n_from)
+                for n_from in norm_to_orig.get(canon_t, []):
+                    keys_to_bind.add(n_from)
+                for k in keys_to_bind:
+                    out[k] = rec
+                    out[k.replace("_", " ")] = rec
+        return out
+    finally:
+        if local_sess:
+            sess.close()
+
+
+def list_category_members(cat_title, api_url=API_URL, cmtype="file", cmnamespace=None, cap=300, session=None):
+    """Paginates categorymembers up to `cap` items."""
+    items = []
+    params = {
+        "action": "query",
+        "list": "categorymembers",
+        "cmtitle": cat_title,
+        "cmtype": cmtype,
+        "cmlimit": "max",
+        "format": "json",
+    }
+    if cmnamespace is not None:
+        params["cmnamespace"] = cmnamespace
+
+    local_sess = session is None
+    sess = session or requests.Session()
+    try:
+        while len(items) < cap:
+            resp = sess.get(api_url, params=params, headers={"User-Agent": "BahaiWorksBot/1.0"}, timeout=20)
+            resp.raise_for_status()
+            data = resp.json()
+            items.extend((data.get("query") or {}).get("categorymembers") or [])
+            if "continue" in data and len(items) < cap:
+                params.update(data["continue"])
+            else:
+                break
+        return items[:cap]
+    finally:
+        if local_sess:
+            sess.close()
+
+
+def find_bahaiworks_transcript_usages(canonical_media_filename, media_direct_url=None, session=None):
+    """Auto-discovers any existing Transcript: page (ns 4030) on bahai.works referencing this file."""
+    clean_fn = re.sub(r"^\s*File\s*:\s*", "", str(canonical_media_filename or "").strip(), flags=re.IGNORECASE)
+    if not clean_fn:
+        return None
+
+    params = {
+        "action": "query",
+        "list": "imageusage",
+        "iutitle": f"File:{clean_fn}",
+        "iunamespace": "4030",
+        "iulimit": "5",
+        "format": "json",
+    }
+    if media_direct_url and "://" in str(media_direct_url):
+        proto, rest = str(media_direct_url).strip().split("://", 1)
+        if rest:
+            params["list"] = "imageusage|exturlusage"
+            params["euprotocol"] = proto.lower()
+            params["euquery"] = rest
+            params["eunamespace"] = "4030"
+            params["eulimit"] = "5"
+
+    local_sess = session is None
+    sess = session or requests.Session()
+    try:
+        resp = sess.get(API_URL, params=params, headers={"User-Agent": "BahaiWorksBot/1.0"}, timeout=15)
+        resp.raise_for_status()
+        qdata = resp.json().get("query", {}) or {}
+        for iu in (qdata.get("imageusage") or []):
+            t = str(iu.get("title") or "").replace("_", " ").strip()
+            if t.lower().startswith("transcript:"):
+                return t
+        for eu in (qdata.get("exturlusage") or []):
+            t = str(eu.get("title") or "").replace("_", " ").strip()
+            if t.lower().startswith("transcript:"):
+                return t
+    except Exception:
+        return None
+    finally:
+        if local_sess:
+            sess.close()
+    return None
+
+
+def ensure_works_backlink_on_media_file(media_filename, transcript_title, session=None):
+    """Ensures File:<media_filename> on bahai.media contains {{works|<transcript_title>}}."""
+    clean_fn = re.sub(r"^\s*File\s*:\s*", "", str(media_filename or "").strip(), flags=re.IGNORECASE)
+    file_title = f"File:{clean_fn}"
+    clean_tr = str(transcript_title or "").replace("_", " ").strip()
+    if not clean_tr.lower().startswith("transcript:"):
+        clean_tr = f"Transcript:{clean_tr}"
+
+    info = fetch_page_info(file_title, api_url=MEDIA_API_URL, include_imageinfo=False, session=session)
+    existing = str(info.get("wikitext") or "")
+    if re.search(r"\{\{\s*works\s*\|", existing, flags=re.IGNORECASE):
+        return False
+
+    tag = f"{{{{works|{clean_tr}}}}}"
+    sec_m = re.search(r"(==\s*File\s+info\s*==\s*\n?)", existing, flags=re.IGNORECASE)
+    if sec_m:
+        new_wt = existing[: sec_m.end()] + tag + "\n" + existing[sec_m.end() :]
+    elif existing.strip():
+        new_wt = f"== File info ==\n{tag}\n\n{existing.lstrip()}"
+    else:
+        new_wt = f"== File info ==\n{tag}\n"
+
+    upload_to_mediawiki(
+        title=file_title,
+        content=new_wt,
+        summary=f"Link transcript [[works:{clean_tr}]] via Dashboard",
+        session=session,
+        api_url=MEDIA_API_URL,
+    )
+    return True
+

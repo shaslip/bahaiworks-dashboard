@@ -3,7 +3,7 @@ import subprocess
 import glob
 from collections import Counter
 from PIL import Image
-import google.generativeai as genai
+from google import genai
 from dotenv import load_dotenv
 import shutil
 import re
@@ -19,7 +19,7 @@ if not api_key:
     except ImportError:
         raise ValueError("GEMINI_API_KEY not found.")
 
-genai.configure(api_key=api_key)
+_client = genai.Client(api_key=api_key)
 
 def extract_single_page(pdf_path, page_num, output_dir, filename=""):
     """Extracts a single specific page from PDF to PNG."""
@@ -44,8 +44,6 @@ def extract_single_page(pdf_path, page_num, output_dir, filename=""):
 
 def get_printed_page_number(image_path):
     """Asks Gemini for page number AND double-page detection."""
-    model = genai.GenerativeModel('gemini-3-flash-preview') 
-    
     try:
         with Image.open(image_path) as img:
             prompt = (
@@ -54,8 +52,11 @@ def get_printed_page_number(image_path):
                 "2. Is this image a 'double-page spread' (scanned with two physical book pages visible on one PDF page)?\n"
                 "Reply in this format: {PageNumber}|{YES/NO}"
             )
-            response = model.generate_content([prompt, img])
-            raw_text = response.text.strip()
+            response = _client.models.generate_content(
+                model='gemini-3-flash-preview',
+                contents=[prompt, img]
+            )
+            raw_text = (response.text or "").strip()
             
             # Parse: "45|YES" or "NONE|NO"
             parts = raw_text.split('|')

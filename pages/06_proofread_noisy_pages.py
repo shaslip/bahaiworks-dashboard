@@ -12,7 +12,6 @@ import requests
 import sqlite3
 from PIL import Image
 import fitz  # PyMuPDF
-import google.generativeai as genai
 from src.gemini_processor import proofread_page
 
 # --- Path Setup ---
@@ -30,8 +29,6 @@ from src.mediawiki_uploader import upload_to_bahaiworks, API_URL
 if 'GEMINI_API_KEY' not in os.environ:
     st.error("GEMINI_API_KEY not found. Check your .env file.")
     st.stop()
-
-genai.configure(api_key=os.environ["GEMINI_API_KEY"])
 
 st.set_page_config(page_title="Noisy Page Proofreader", page_icon="🛡️", layout="wide")
 

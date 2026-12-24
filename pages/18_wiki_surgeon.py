@@ -7,8 +7,7 @@ import json
 import concurrent.futures
 import json_repair
 from dotenv import load_dotenv
-import google.generativeai as genai
-from google.generativeai.types import HarmCategory, HarmBlockThreshold
+from google.genai import types
 
 from src.mediawiki_uploader import (
     API_URL,
@@ -17,11 +16,14 @@ from src.mediawiki_uploader import (
     fetch_wikitext_batch,
     upload_to_bahaiworks,
 )
-from src.gemini_processor import MODEL_NAME, check_fatal_rate_limit
+from src.gemini_processor import (
+    MODEL_NAME,
+    BLOCK_NONE_SAFETY_SETTINGS,
+    check_fatal_rate_limit,
+    get_gemini_client,
+)
 
 load_dotenv()
-if os.getenv("GEMINI_API_KEY"):
-    genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
 
 st.set_page_config(page_title="Wiki Surgeon", page_icon="🩺", layout="wide")
 st.title("🩺 Wiki Surgeon (Pywikibot Regex & Surgical LLM Patcher)")
@@ -396,7 +398,7 @@ def propose_surgical_llm_patches_packed(items_chunk: list[dict]) -> dict[int, di
     if not items_chunk:
         return {}
 
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client(timeout_ms=180_000)
     payload_json = json.dumps(
         [
             {
@@ -442,16 +444,13 @@ Return ONLY a valid JSON array of objects, one for each input item, with these e
   }}
 ]"""
 
-    safety_settings = {
-        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-    }
-
     try:
-        resp = model.generate_content(prompt, safety_settings=safety_settings, request_options={"timeout": 180})
-        parsed = json_repair.loads(resp.text)
+        resp = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+            config=types.GenerateContentConfig(safety_settings=BLOCK_NONE_SAFETY_SETTINGS),
+        )
+        parsed = json_repair.loads(resp.text or "")
         if isinstance(parsed, dict) and "items" in parsed:
             parsed = parsed["items"]
         if not isinstance(parsed, list):

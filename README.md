@@ -159,7 +159,7 @@ dashboard/
 Major libraries used:
 
 * `streamlit` & `streamlit-cropper` (UI)
-* `google-generativeai` (LLM analysis)
+* `google-genai` (LLM analysis & media transcription)
 * `sqlalchemy` (Database ORM)
 * `pymupdf` (PDF processing)
 * `wikibaseintegrator` (Bahaidata sync)

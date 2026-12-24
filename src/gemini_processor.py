@@ -4,19 +4,62 @@ import re
 import time
 import io
 import json_repair
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 from google.cloud import documentai
 from google.api_core.client_options import ClientOptions
 from google.oauth2 import service_account
 import fitz
 from PIL import Image
-from google.generativeai.types import HarmCategory, HarmBlockThreshold
+from dotenv import load_dotenv
 
-# Configure Gemini
-genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
+load_dotenv()
 
 # Your specific model
 MODEL_NAME = 'gemini-3.8-flash'
+
+BLOCK_NONE_SAFETY_SETTINGS = [
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+]
+
+
+def get_gemini_client(api_version=None, timeout_ms=None):
+    """Returns a configured google.genai.Client (with optional api_version / timeout_ms)."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY not found in environment variables.")
+    http_opts = {}
+    if api_version:
+        http_opts["api_version"] = api_version
+    if timeout_ms:
+        http_opts["timeout"] = int(timeout_ms)
+    if http_opts:
+        return genai.Client(api_key=api_key, http_options=http_opts)
+    return genai.Client(api_key=api_key)
+
+
+def _is_recitation_block(response) -> bool:
+    """Checks whether Gemini blocked the response due to copyright/recitation."""
+    cands = getattr(response, "candidates", None) or []
+    if not cands:
+        return False
+    reason = getattr(cands[0], "finish_reason", None)
+    return reason == types.FinishReason.RECITATION or "RECITATION" in str(reason or "").upper()
 
 def check_fatal_rate_limit(e):
     """Helper to detect 429 Rate Limit, Resource Exhausted, or Quota errors and raise them immediately."""
@@ -87,7 +130,7 @@ def extract_metadata_from_pdf(pdf_path, page_range_str):
 
     if not images: return {"error": "No images extracted"}
 
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client()
     
     prompt = """
     Analyze these images of a book's copyright/title pages. 
@@ -100,23 +143,21 @@ def extract_metadata_from_pdf(pdf_path, page_range_str):
     
     Output strictly valid JSON.
     """
-    
-    safety_settings = {
-        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-    }
 
     try:
         print("Debug: Sending Metadata request to Gemini...")
-        response = model.generate_content([prompt, *images], safety_settings=safety_settings)
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[prompt, *images],
+            config=types.GenerateContentConfig(safety_settings=BLOCK_NONE_SAFETY_SETTINGS),
+        )
         print("Debug: Metadata response received.")
         
-        match = re.search(r'\{.*\}', response.text, re.DOTALL)
+        resp_text = response.text or ""
+        match = re.search(r'\{.*\}', resp_text, re.DOTALL)
         if match:
             return json.loads(match.group(0))
-        return {"error": "No JSON found in response", "raw": response.text}
+        return {"error": "No JSON found in response", "raw": resp_text}
     except Exception as e:
         check_fatal_rate_limit(e)
         print(f"Debug: Metadata Error: {e}")
@@ -139,7 +180,7 @@ def extract_toc_from_pdf(pdf_path, page_range_str):
         print(f"Debug: PDF Conversion Error: {e}")
         return {"toc_json": [], "toc_wikitext": "", "error": f"PDF Conversion Error: {e}"}
 
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client()
     
     prompt = """
     Analyze these images of a Table of Contents.
@@ -158,23 +199,21 @@ def extract_toc_from_pdf(pdf_path, page_range_str):
     
     Output strictly valid JSON.
     """
-    
-    safety_settings = {
-        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-    }
 
     try:
         print("Debug: Sending TOC request to Gemini...")
-        response = model.generate_content([prompt, *images], safety_settings=safety_settings)
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[prompt, *images],
+            config=types.GenerateContentConfig(safety_settings=BLOCK_NONE_SAFETY_SETTINGS),
+        )
         print("Debug: TOC response received.")
         
         if response.prompt_feedback:
              print(f"Debug: Prompt Feedback: {response.prompt_feedback}")
         
-        match = re.search(r'\[.*\]', response.text, re.DOTALL)
+        resp_text = response.text or ""
+        match = re.search(r'\[.*\]', resp_text, re.DOTALL)
         
         if match:
             toc_list = json.loads(match.group(0))
@@ -185,8 +224,8 @@ def extract_toc_from_pdf(pdf_path, page_range_str):
                 "toc_wikitext": toc_wikitext
             }
         else:
-            print(f"Debug: No JSON found. Raw text: {response.text}")
-            return {"toc_json": [], "toc_wikitext": "", "error": "No JSON List found", "raw": response.text}
+            print(f"Debug: No JSON found. Raw text: {resp_text}")
+            return {"toc_json": [], "toc_wikitext": "", "error": "No JSON List found", "raw": resp_text}
             
     except Exception as e:
         check_fatal_rate_limit(e)
@@ -276,7 +315,7 @@ def reformat_raw_text(raw_text, book_title=None, chapter_title=None):
     if not raw_text or not raw_text.strip():
         return "--BLANK--"
 
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client(timeout_ms=120_000)
     running_head_hint = _build_running_head_hint(book_title, chapter_title)
     
     prompt = f"""
@@ -306,16 +345,16 @@ def reformat_raw_text(raw_text, book_title=None, chapter_title=None):
     
     for attempt in range(max_net_retries):
         try:
-            response = model.generate_content(
-                full_prompt,
-                request_options={"timeout": 120}
+            response = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=full_prompt,
             )
             
             # Throw the clean error flag so batch_worker can trigger the DocAI fallback
-            if response.prompt_feedback.block_reason:
+            if response.prompt_feedback and response.prompt_feedback.block_reason:
                  return "FORMATTING_ERROR" 
                  
-            text = response.text.strip()
+            text = (response.text or "").strip()
             text = re.sub(r'^[ \t]+', '', text, flags=re.MULTILINE)
             return text
             
@@ -332,7 +371,7 @@ def proofread_page(image):
     """
     Strict archival transcription (Original Logic).
     """
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client(timeout_ms=120_000)
     prompt = """
     You are a strict archival transcription engine. 
     1. Transcribe the text from this page image character-for-character.
@@ -342,11 +381,11 @@ def proofread_page(image):
     5. Return ONLY the text. No markdown formatting blocks (```), no conversational filler.
     """
     try:
-        response = model.generate_content(
-            [prompt, image],
-            request_options={"timeout": 120}
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[prompt, image],
         )
-        text = response.text.strip()
+        text = (response.text or "").strip()
         text = re.sub(r'^[ \t]+', '', text, flags=re.MULTILINE)
         return text
     except Exception as e:
@@ -360,7 +399,7 @@ def proofread_with_formatting(image, book_title=None, chapter_title=None):
     - Removes page headers/footers/page numbers.
     - Includes RETRY logic for Copyright/Recitation errors.
     """
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client(timeout_ms=120_000)
     running_head_hint = _build_running_head_hint(book_title, chapter_title)
     
     # Prompt updated to emphasize "Text Extraction" to potentially bypass recitation triggers
@@ -393,19 +432,19 @@ def proofread_with_formatting(image, book_title=None, chapter_title=None):
     for attempt in range(max_retries):
         try:
             # Generate content
-            response = model.generate_content(
-                [prompt, image],
-                request_options={"timeout": 120}
+            response = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=[prompt, image],
             )
             
-            # Check for Recitation/Copyright block (finish_reason 4)
+            # Check for Recitation/Copyright block (finish_reason RECITATION)
             # We check this BEFORE accessing .text to avoid the crash
-            if response.candidates and response.candidates[0].finish_reason == 4:
+            if _is_recitation_block(response):
                 print(f"Blocked by Copyright/Recitation filters.")
                 return "GEMINI_ERROR: Recitation/Copyright Block"
 
             # If we get here, it should be safe to access .text
-            text = response.text.strip()
+            text = (response.text or "").strip()
             
             # Remove leading whitespace from every line.
             text = re.sub(r'^[ \t]+', '', text, flags=re.MULTILINE)
@@ -426,7 +465,7 @@ def get_chapter_split_indices(page_text, target_chapter, unmapped_chapters, cust
     """
     Chunks page text into paragraphs and asks Gemini to identify the starting index for specific chapters.
     """
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client()
     
     # Chunk the page text by natural paragraph breaks
     blocks = [b.strip() for b in re.split(r'\n{2,}', page_text) if b.strip()]
@@ -453,8 +492,8 @@ def get_chapter_split_indices(page_text, target_chapter, unmapped_chapters, cust
     """
     
     try:
-        response = model.generate_content(prompt)
-        result = json_repair.loads(response.text)
+        response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+        result = json_repair.loads(response.text or "")
         return result, blocks
     except Exception as e:
         check_fatal_rate_limit(e)
@@ -506,7 +545,7 @@ def extract_image_caption_and_filename(image, default_name="fallback_image.png",
     """
     Sends a page image to Gemini to extract captions and propose filenames for all images on the page.
     """
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client()
     
     if is_full_page_doc:
         prompt = """
@@ -587,12 +626,7 @@ def extract_image_caption_and_filename(image, default_name="fallback_image.png",
         If there are no images, return an empty array [].
         """
     
-    safety_settings = {
-        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-    }
+    safety_cfg = types.GenerateContentConfig(safety_settings=BLOCK_NONE_SAFETY_SETTINGS)
 
     def clean_filename(fname, default_idx):
         if not fname: 
@@ -614,20 +648,21 @@ def extract_image_caption_and_filename(image, default_name="fallback_image.png",
         return fname
 
     try:
-        response = model.generate_content([prompt, image], safety_settings=safety_settings)
+        response = client.models.generate_content(model=MODEL_NAME, contents=[prompt, image], config=safety_cfg)
         
-        # 1st Check for Recitation/Copyright block (finish_reason 4)
-        if response.candidates and response.candidates[0].finish_reason == 4:
+        # 1st Check for Recitation/Copyright block (finish_reason RECITATION)
+        if _is_recitation_block(response):
             print("Debug: Caught recitation block. Retrying with selective short caption prompt...")
-            response = model.generate_content([prompt_retry, image], safety_settings=safety_settings)
+            response = client.models.generate_content(model=MODEL_NAME, contents=[prompt_retry, image], config=safety_cfg)
             
             # 2nd Check for Recitation/Copyright block
-            if response.candidates and response.candidates[0].finish_reason == 4:
+            if _is_recitation_block(response):
                 print("Debug: Caught recitation block AGAIN. Retrying with strict no-caption fallback...")
-                response = model.generate_content([prompt_fallback, image], safety_settings=safety_settings)
+                response = client.models.generate_content(model=MODEL_NAME, contents=[prompt_fallback, image], config=safety_cfg)
         
+        resp_text = response.text or ""
         # Try to match an array first
-        match_array = re.search(r'\[.*\]', response.text, re.DOTALL)
+        match_array = re.search(r'\[.*\]', resp_text, re.DOTALL)
         if match_array:
             data = json.loads(match_array.group(0))
             for i, item in enumerate(data):
@@ -635,7 +670,7 @@ def extract_image_caption_and_filename(image, default_name="fallback_image.png",
             return data
             
         # Fallback if it returns a single object by mistake
-        match_obj = re.search(r'\{.*\}', response.text, re.DOTALL)
+        match_obj = re.search(r'\{.*\}', resp_text, re.DOTALL)
         if match_obj:
             data = json.loads(match_obj.group(0))
             data["filename"] = clean_filename(data.get("filename", ""), 0)
@@ -709,7 +744,7 @@ def format_file_description(wikitext, target_category):
         bottom_part = re.sub(r'\n{3,}', '\n\n', bottom_part).strip()
 
     # 3. Gemini Processing for Top Part
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client()
     prompt = f"""
     You are an assistant helping format MediaWiki image description pages.
     
@@ -739,21 +774,18 @@ def format_file_description(wikitext, target_category):
     ORIGINAL TEXT:
     {top_part}
     """
-    
-    safety_settings = {
-        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-    }
 
     try:
         # Failsafe if top part is somehow totally empty
         if not top_part:
             gemini_text = "== File info ==\n{{cs\n| caption = \n| source = \n}}"
         else:
-            response = model.generate_content(prompt, safety_settings=safety_settings)
-            gemini_text = response.text.strip()
+            response = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=prompt,
+                config=types.GenerateContentConfig(safety_settings=BLOCK_NONE_SAFETY_SETTINGS),
+            )
+            gemini_text = (response.text or "").strip()
             # Strip markdown blocks if Gemini disobeys
             gemini_text = re.sub(r'^```(?:mediawiki|wikitext)?\n|\n```$', '', gemini_text, flags=re.MULTILINE).strip()
 
@@ -778,7 +810,7 @@ def suggest_blind_categories(caption, context=""):
     """
     Step 1: Asks Gemini to extract specific entities from the caption + context.
     """
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client()
     prompt = f"""
     Context (Source Publication/Category): {context}
     Image Caption: "{caption}"
@@ -794,8 +826,8 @@ def suggest_blind_categories(caption, context=""):
     Example: ["Bosch Bahá'í School", "Five Year Plan (1974–1979)", "Kazem Kazemzadeh"]
     """
     try:
-        response = model.generate_content(prompt)
-        match = re.search(r'\[.*\]', response.text, re.DOTALL)
+        response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+        match = re.search(r'\[.*\]', response.text or "", re.DOTALL)
         if match:
             return json.loads(match.group(0))
         return []
@@ -807,7 +839,7 @@ def filter_fuzzy_categories(caption, candidates, context=""):
     """
     Step 3: Asks Gemini to pick the valid categories from the fuzzy matches.
     """
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client()
     candidates_json = json.dumps(candidates, indent=2)
     
     prompt = f"""
@@ -828,8 +860,8 @@ def filter_fuzzy_categories(caption, candidates, context=""):
     Return ONLY a valid JSON array of strings containing your selections. If none apply, return [].
     """
     try:
-        response = model.generate_content(prompt)
-        match = re.search(r'\[.*\]', response.text, re.DOTALL)
+        response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+        match = re.search(r'\[.*\]', response.text or "", re.DOTALL)
         if match:
             return json.loads(match.group(0))
         return []
@@ -842,7 +874,7 @@ def map_faces_to_caption(image_with_boxes, caption_text):
     Takes an image with numbered bounding boxes drawn on it, and the caption text.
     Asks Gemini to extract names and map them to the box IDs.
     """
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = get_gemini_client()
     
     prompt = f"""
     Analyze this image which has numbered bounding boxes drawn on it, and the following caption:
@@ -859,17 +891,14 @@ def map_faces_to_caption(image_with_boxes, caption_text):
     If a name is mentioned but you cannot confidently find their face/box, set "box_id" to null.
     If no names are found, return an empty array [].
     """
-    
-    safety_settings = {
-        HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-        HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-    }
 
     try:
-        response = model.generate_content([prompt, image_with_boxes], safety_settings=safety_settings)
-        match = re.search(r'\[.*\]', response.text, re.DOTALL)
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[prompt, image_with_boxes],
+            config=types.GenerateContentConfig(safety_settings=BLOCK_NONE_SAFETY_SETTINGS),
+        )
+        match = re.search(r'\[.*\]', response.text or "", re.DOTALL)
         if match:
             return json.loads(match.group(0))
         return []

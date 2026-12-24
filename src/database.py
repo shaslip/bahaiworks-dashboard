@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import create_engine, String, Integer, Float, Text, DateTime, event
+from sqlalchemy import create_engine, String, Integer, BigInteger, Float, Boolean, Text, DateTime, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 from src.config import DB_PATH
 
@@ -47,6 +47,71 @@ class Document(Base):
 
     def __repr__(self):
         return f"<Document(filename='{self.filename}', status='{self.status}')>"
+
+
+class TranscriptionJob(Base):
+    __tablename__ = "transcription_jobs"
+
+    job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    batch_group_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, index=True)
+    model_name: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+
+    # Media source info
+    input_url: Mapped[str] = mapped_column(Text)
+    source_site: Mapped[str] = mapped_column(String(20), default="bahaimedia")
+    media_filename: Mapped[str] = mapped_column(Text, index=True)
+    media_direct_url: Mapped[str] = mapped_column(Text)
+    media_mime: Mapped[str] = mapped_column(String(80), default="")
+    media_size_bytes: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    media_duration_sec: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    language_code: Mapped[str] = mapped_column(String(16), default="en", index=True)
+
+    # Targets & options
+    target_transcript_title: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    target_timedtext_title: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    generate_transcript: Mapped[bool] = mapped_column(Boolean, default=True)
+    generate_subtitles: Mapped[bool] = mapped_column(Boolean, default=True)
+    header_meta_json: Mapped[str] = mapped_column(Text, default="{}")
+
+    # Existing wiki snapshots at job creation time
+    existing_transcript_rev_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    existing_transcript_ts_level: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    existing_transcript_wikitext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    existing_timedtext_rev_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    existing_timedtext_srt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Execution & progress
+    status: Mapped[str] = mapped_column(String(24), default="PENDING", index=True)
+    progress_pct: Mapped[int] = mapped_column(Integer, default=0)
+    progress_stage: Mapped[str] = mapped_column(Text, default="Queued")
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0)
+    chunks_completed: Mapped[int] = mapped_column(Integer, default=0)
+
+    # Usage & cost
+    prompt_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    candidate_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+
+    # Generated / editable drafts
+    transcript_wikitext: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    subtitles_srt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Publish tracking
+    published_transcript_rev_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    published_transcript_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    published_timedtext_rev_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    published_timedtext_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    file_backlink_added: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def __repr__(self):
+        return f"<TranscriptionJob(job_id='{self.job_id}', media='{self.media_filename}', status='{self.status}')>"
+
 
 # 4. Initialization Function
 def init_db():

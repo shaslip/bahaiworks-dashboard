@@ -2,13 +2,12 @@ import fitz  # PyMuPDF
 from PIL import Image
 import io
 import os
-import google.generativeai as genai
+from google import genai
 from dotenv import load_dotenv
 
 load_dotenv()
 api_key = os.getenv("GEMINI_API_KEY")
-if api_key:
-    genai.configure(api_key=api_key)
+_client = genai.Client(api_key=api_key) if api_key else None
 
 def extract_preview_images(file_path: str, max_pages: int = 3):
     """
@@ -62,7 +61,7 @@ def merge_pdf_pair(cover_path: str, content_path: str, output_path: str) -> bool
         print(f"    ❌ Merge Error: {e}")
         return False
 
-def _is_page_double(doc, page_num, model):
+def _is_page_double(doc, page_num, client, model_name='gemini-3-flash-preview'):
     """Helper: returns True if page is a double spread."""
     try:
         page = doc.load_page(page_num)
@@ -71,8 +70,8 @@ def _is_page_double(doc, page_num, model):
         img = Image.open(io.BytesIO(img_data))
         
         prompt = "Is this image a 'double-page spread' (two physical book pages on one scan)? Reply ONLY with 'YES' or 'NO'."
-        response = model.generate_content([prompt, img])
-        return response.text.strip().upper() == "YES"
+        response = client.models.generate_content(model=model_name, contents=[prompt, img])
+        return (response.text or "").strip().upper() == "YES"
     except:
         return False
 
@@ -91,17 +90,17 @@ def analyze_split_boundaries(pdf_path):
     last_double = total - 1
     
     # Use same model as auto_config
-    model = genai.GenerativeModel('gemini-3-flash-preview')
+    client = _client or genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
     
     # Scan Head
     for i in head_range:
-        if _is_page_double(doc, i, model):
+        if _is_page_double(doc, i, client):
             first_double = i
             break
             
     # Scan Tail (Backward)
     for i in reversed(tail_range):
-        if _is_page_double(doc, i, model):
+        if _is_page_double(doc, i, client):
             last_double = i
             break
             
