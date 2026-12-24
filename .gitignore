@@ -4,3 +4,9 @@ __pycache__
 category_cache.json
 category_exclusions.txt
 category_aliases.txt
+/book_cache/*
+auto_cat_results.json
+automation_state.json
+book_sweeper_queue.json
+category_sweeper_state.json
+service_account.json
