@@ -245,7 +245,7 @@ with tab_tier1:
     enabled_t1: list[str] = []
     r_cols = st.columns(2)
     for idx, (rule_key, (rule_label, _)) in enumerate(TIER1_RULES.items()):
-        default_on = rule_key != "fix_malformed_templates"
+        default_on = rule_key not in ("unwrap_hard_newlines", "fix_malformed_templates")
         with r_cols[idx % 2]:
             if st.checkbox(rule_label, value=default_on, key=f"cc_t1_rule_{rule_key}"):
                 enabled_t1.append(rule_key)
