@@ -227,6 +227,37 @@ class TestCompilationCleaner(unittest.TestCase):
                 self.assertTrue(rows[0]["Approve"])
                 self.assertIn("{{ibid|Compilation X}}", rows[0]["Replace (Surgical)"])
 
+    def test_coalesce_overlapping_windows_and_overlap_warning_label(self):
+        wt = (
+            "1. First quote.\n"
+            ":''Bahá’u’lláh, in Family Life 2''\n\n"
+            "2. Second quote.\n"
+            "Bahá’u’lláh. qtd. in letter dated 5/3/36, in Family Life 10\n"
+        )
+        wins = extract_tier2_windows("Test/Page", wt, ["citation_format", "ocr_punctuation"])
+        self.assertEqual(len(wins), 1)
+        self.assertIn("citation_format", wins[0]["category"])
+        self.assertIn("ocr_punctuation", wins[0]["category"])
+
+        patched, applied, errs = apply_surgical_patches_to_wikitext(
+            wt,
+            [
+                {
+                    "find": "2. Second quote.\nBahá’u’lláh. qtd. in letter dated 5/3/36, in Family Life 10",
+                    "replace": "2. Second quote.\n:''Bahá’u’lláh. qtd. in letter dated 5/3/36, in Family Life 10''",
+                    "summary": "Format citation",
+                },
+                {
+                    "find": "2. Second quote.\nBahá’u’lláh. qtd. in letter dated 5/3/36, in Family Life 10",
+                    "replace": "2. Second quote.\nBahá’u’lláh, qtd. in letter dated 5/3/36, in Family Life 10",
+                    "summary": "Fix period",
+                },
+            ],
+        )
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("OVERLAPPING_PATCH", errs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -702,6 +702,7 @@ def extract_tier2_windows(
     categories: list[str],
     window_radius: int = 320,
     max_windows_per_page: int = 25,
+    coalesce_gap: int = 80,
 ) -> list[dict[str, Any]]:
     """
     Extracts targeted local windows for Tier 2 surgical Gemini patching:
@@ -709,11 +710,14 @@ def extract_tier2_windows(
       - 'citation_format': unindented / inconsistent citation lines
       - 'ocr_punctuation': OCR period/newline or `. qtd. in` suspects
       - 'fused_page_word': letter-to-letter `word{{page|...}}word` (disambiguated from mid-word breaks)
+    Nearby anchors within `coalesce_gap` chars are merged into a single atomic window
+    so multiple defects on the same line (e.g. `citation_format` + `ocr_punctuation`)
+    are repaired together without overlapping-patch collisions.
     """
     if not wikitext:
         return []
 
-    windows: list[dict[str, Any]] = []
+    raw_anchors: list[dict[str, Any]] = []
     lines = wikitext.splitlines(keepends=True)
     line_offsets: list[int] = []
     pos = 0
@@ -721,36 +725,16 @@ def extract_tier2_windows(
         line_offsets.append(pos)
         pos += len(ln)
 
-    def _add_window(cat: str, char_pos: int, extra: dict[str, Any] | None = None) -> None:
-        if len(windows) >= max_windows_per_page:
-            return
-        start = max(0, char_pos - window_radius)
-        end = min(len(wikitext), char_pos + window_radius)
-        win_txt = wikitext[start:end]
-        rec: dict[str, Any] = {
-            "title": title,
-            "category": cat,
-            "char_pos": char_pos,
-            "window": win_txt,
-            "preceding_citations": [],
-            "crosses_heading": False,
-        }
-        if extra:
-            rec.update(extra)
-        windows.append(rec)
-
     if "ibid" in categories:
         for i, ln in enumerate(lines):
             if _IBID_RE.search(ln):
                 prev_cits, crosses_heading = _collect_preceding_citations(lines, i, max_cits=3)
-                _add_window(
-                    "ibid",
-                    line_offsets[i],
-                    {
-                        "preceding_citations": prev_cits,
-                        "crosses_heading": crosses_heading,
-                    },
-                )
+                raw_anchors.append({
+                    "category": "ibid",
+                    "char_pos": line_offsets[i],
+                    "preceding_citations": prev_cits,
+                    "crosses_heading": crosses_heading,
+                })
 
     if "citation_format" in categories:
         indented_cnt, bare_cnt, _ = _count_citation_styles(wikitext)
@@ -765,15 +749,71 @@ def extract_tier2_windows(
                     and len(s) <= 320
                     and ("," in s or re.search(r"\b\d{1,4}\b", s))
                 ):
-                    _add_window("citation_format", line_offsets[i], {"page_has_indented": indented_cnt > 0})
+                    raw_anchors.append({
+                        "category": "citation_format",
+                        "char_pos": line_offsets[i],
+                        "preceding_citations": [],
+                        "crosses_heading": False,
+                        "page_has_indented": indented_cnt > 0,
+                    })
 
     if "ocr_punctuation" in categories:
         for m in _OCR_SUSPECT_RE.finditer(wikitext):
-            _add_window("ocr_punctuation", m.start())
+            raw_anchors.append({
+                "category": "ocr_punctuation",
+                "char_pos": m.start(),
+                "preceding_citations": [],
+                "crosses_heading": False,
+            })
 
     if "fused_page_word" in categories:
         for m in _LETTER_FUSED_PAGE_RE.finditer(wikitext):
-            _add_window("fused_page_word", m.start())
+            raw_anchors.append({
+                "category": "fused_page_word",
+                "char_pos": m.start(),
+                "preceding_citations": [],
+                "crosses_heading": False,
+            })
+
+    if not raw_anchors:
+        return []
+
+    raw_anchors.sort(key=lambda a: a["char_pos"])
+
+    # Coalesce same-line / immediately adjacent anchors (e.g. citation_format + ocr_punctuation)
+    # while keeping each `ibid` anchor separate so its exact heading-boundary & preceding citations stay intact.
+    clusters: list[list[dict[str, Any]]] = []
+    for anc in raw_anchors:
+        if (
+            clusters
+            and anc["category"] != "ibid"
+            and all(a["category"] != "ibid" for a in clusters[-1])
+            and (anc["char_pos"] - clusters[-1][-1]["char_pos"]) <= coalesce_gap
+        ):
+            clusters[-1].append(anc)
+        else:
+            clusters.append([anc])
+
+    windows: list[dict[str, Any]] = []
+    for cluster in clusters[:max_windows_per_page]:
+        min_pos = cluster[0]["char_pos"]
+        max_pos = cluster[-1]["char_pos"]
+        start = max(0, min_pos - window_radius)
+        end = min(len(wikitext), max_pos + window_radius)
+        cats = list(dict.fromkeys(a["category"] for a in cluster))
+        prev_cits: list[str] = []
+        for a in cluster:
+            for pc in a.get("preceding_citations") or []:
+                if pc not in prev_cits:
+                    prev_cits.append(pc)
+        windows.append({
+            "title": title,
+            "category": "+".join(cats),
+            "char_pos": min_pos,
+            "window": wikitext[start:end],
+            "preceding_citations": prev_cits[-3:],
+            "crosses_heading": any(a.get("crosses_heading") for a in cluster),
+        })
 
     return windows
 
@@ -824,6 +864,8 @@ def apply_surgical_patches_to_wikitext(
 
         ok, reason = validate_patch_safety(curr, find_s, rep_s)
         if not ok:
+            if reason == "HALLUCINATED_FIND (0 matches)" and find_s and wikitext.count(find_s) == 1:
+                reason = "OVERLAPPING_PATCH (earlier patch on this page already edited this region)"
             errors.append(f"Skipped patch ({summ}): {reason}")
             continue
 
@@ -1183,7 +1225,7 @@ def build_tier2_proposal_rows(
         rep_s = patch.get("replace", "")
         conf = patch.get("confidence", "SKIP")
 
-        if item["category"] == "ibid" and item.get("crosses_heading") and conf == "HIGH":
+        if "ibid" in str(item["category"]) and item.get("crosses_heading") and conf == "HIGH":
             conf = "LOW"
 
         if conf not in ("SKIP", "ERROR"):

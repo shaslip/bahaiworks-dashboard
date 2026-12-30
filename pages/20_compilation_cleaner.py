@@ -63,10 +63,21 @@ with col_mode:
         value=True,
         help="Skips root pages that only embed `<pdf>File:...</pdf>` so scanning focuses on `/Text` and chapter subpages.",
     )
+    exclude_prefixes_raw = st.text_area(
+        "Exclude Title Prefixes (one per line, optional)",
+        height=68,
+        placeholder="e.g. Unrestrained as the Wind",
+        help="Any discovered page whose title starts with one of these prefixes is excluded from the queue.",
+    )
 
 
 def _reset_queue(titles: list[str]) -> None:
-    st.session_state["cc_target_titles"] = list(dict.fromkeys(titles))
+    excludes = [ln.strip().replace("_", " ").lower() for ln in exclude_prefixes_raw.splitlines() if ln.strip()]
+    filtered = [
+        t for t in dict.fromkeys(titles)
+        if not any(t.lower().startswith(ex) for ex in excludes)
+    ]
+    st.session_state["cc_target_titles"] = filtered
     for k in ("cc_wikitext_cache", "cc_scan_rows", "cc_t1_proposals", "cc_t2_proposals"):
         st.session_state.pop(k, None)
 
@@ -402,14 +413,6 @@ with tab_tier2:
             help="Standard format for unindented citation lines on the same compilation.",
         )
 
-    c_lim1, c_lim2, c_lim3 = st.columns(3)
-    with c_lim1:
-        t2_page_limit = st.number_input("Max Pages to Inspect", min_value=1, max_value=200, value=min(20, max(1, len(target_titles))))
-    with c_lim2:
-        t2_win_per_page = st.number_input("Max Windows per Page", min_value=1, max_value=250, value=100)
-    with c_lim3:
-        t2_pack_size = st.slider("Windows Packed per Gemini Call", min_value=1, max_value=12, value=5)
-
     t2_exec_mode = st.radio(
         "Execution Mode",
         [
@@ -420,6 +423,22 @@ with tab_tier2:
         key="cc_t2_exec_mode",
     )
     use_async_batch = t2_exec_mode.startswith("💸")
+
+    if not use_async_batch:
+        c_lim1, c_lim2, c_lim3 = st.columns(3)
+        with c_lim1:
+            t2_page_limit = st.number_input("Max Pages to Inspect", min_value=1, max_value=200, value=min(20, max(1, len(target_titles))))
+        with c_lim2:
+            t2_win_per_page = st.number_input("Max Windows per Page", min_value=1, max_value=250, value=100)
+        with c_lim3:
+            t2_pack_size = st.slider("Windows Packed per Gemini Call", min_value=1, max_value=12, value=5)
+    else:
+        c_lim2, c_lim3 = st.columns(2)
+        with c_lim2:
+            t2_win_per_page = st.number_input("Max Windows per Page", min_value=1, max_value=250, value=100)
+        with c_lim3:
+            t2_pack_size = st.slider("Windows Packed per Batch Request", min_value=1, max_value=12, value=5)
+        st.caption(f"Async Batch mode submits **all `{len(target_titles)}` page(s)** in the active queue (no page cap).")
 
     def _prepare_tier2_windows(batch_titles: list[str]) -> tuple[list[dict], dict[str, str]]:
         wt_map = _fetch_queue_wikitext(batch_titles, force_refresh=False)
@@ -494,7 +513,7 @@ with tab_tier2:
             )
 
         if submit_batch:
-            batch_titles = target_titles[: int(t2_page_limit)]
+            batch_titles = list(target_titles)
             with st.spinner(f"Extracting windows & submitting Gemini Batch job for {len(batch_titles)} page(s)..."):
                 prepared, _ = _prepare_tier2_windows(batch_titles)
                 if not prepared:
