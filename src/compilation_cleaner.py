@@ -70,12 +70,15 @@ _AUTHOR_START_RE = re.compile(
     r"""In\s+a\s+letter|"""
     r"""Letter\s+(?:from|written|of)|"""
     r"""Postscript\s+written|"""
+    r"""On\s+behalf\s+of\s+|"""
     r"""Bahá[’']u[’']lláh|"""
     r"""The\s+Báb|"""
     r"""[‘']?Abdu[’']l-Bahá|"""
     r"""Shoghi\s+Effendi|"""
     r"""The\s+Universal\s+House\s+of\s+Justice|"""
     r"""Universal\s+House\s+of\s+Justice|"""
+    r"""National\s+Spiritual\s+Assembly|"""
+    r"""Research\s+Department|"""
     r"""Ibid\.?|"""
     r"""Compilations?,\s)""",
     re.IGNORECASE,
@@ -541,12 +544,12 @@ def _count_citation_styles(wikitext: str) -> tuple[int, int, int]:
     bare = 0
     for line in wikitext.splitlines():
         s = line.strip()
-        if not s or len(s) > 260:
+        if not s or len(s) > 320:
             continue
         if re.match(r"^:+\s*(?:''|\()", s):
             indented += 1
         elif not s.startswith(":") and _AUTHOR_START_RE.match(s) and not re.match(r"^\d+\.\s", s):
-            if len(s) < 160 and ("," in s or re.search(r"\b\d{1,4}\b", s)):
+            if "," in s or re.search(r"\b\d{1,4}\b", s):
                 bare += 1
     inconsistent = bare if (indented > 0 and bare > 0) else 0
     return indented, bare, inconsistent
@@ -637,9 +640,25 @@ def _is_citation_line(stripped: str) -> bool:
     if re.match(r"^:+\s*(?:''|\()", stripped):
         return True
     if not stripped.startswith(":") and _AUTHOR_START_RE.match(stripped) and not re.match(r"^\d+\.\s", stripped):
-        if len(stripped) < 180 and ("," in stripped or re.search(r"\b\d{1,4}\b", stripped)):
+        if "," in stripped or re.search(r"\b\d{1,4}\b", stripped):
             return True
     return False
+
+
+def _is_section_boundary_heading(stripped: str) -> bool:
+    """
+    Returns True only for true section-level headings (`== ... ==` or `=== ... ===`)
+    that are NOT numbered extract-item headings (`===={{o|1172}} ...====`).
+    """
+    m = _HEADING_LINE_RE.match(stripped)
+    if not m:
+        return False
+    hashes, title = m.group(1), m.group(2)
+    if len(hashes) >= 4:
+        return False
+    if re.search(r"\{\{\s*o\s*\|", title, re.IGNORECASE):
+        return False
+    return True
 
 
 def _collect_preceding_citations(
@@ -647,7 +666,7 @@ def _collect_preceding_citations(
 ) -> tuple[list[str], bool]:
     """
     Walks backwards from `target_line_idx` to collect up to `max_cits` preceding
-    citation lines and checks whether a section heading separates `target_line_idx`
+    citation lines and checks whether a section-level heading separates `target_line_idx`
     from the immediately preceding citation line.
     """
     prev_cits: list[str] = []
@@ -658,7 +677,7 @@ def _collect_preceding_citations(
         s = lines[idx].strip()
         if not s:
             continue
-        if _HEADING_LINE_RE.match(s):
+        if _is_section_boundary_heading(s):
             if not prev_cits:
                 saw_heading_before_first_cit = True
             continue
@@ -739,7 +758,7 @@ def extract_tier2_windows(
                     and not s.startswith(":")
                     and _AUTHOR_START_RE.match(s)
                     and not re.match(r"^\d+\.\s", s)
-                    and len(s) < 160
+                    and len(s) <= 320
                     and ("," in s or re.search(r"\b\d{1,4}\b", s))
                 ):
                     _add_window("citation_format", line_offsets[i], {"page_has_indented": indented_cnt > 0})
@@ -852,7 +871,7 @@ Below is a JSON array of {len(items_chunk)} items. Each item has a local `window
 CATEGORIES & RULES:
 1. `ibid`: {ibid_rule}
    - If `crosses_heading` is true, OR `preceding_citations` is empty, OR the antecedent is ambiguous, do NOT guess: set `"confidence": "LOW"` (or `"SKIP"` with empty find/replace).
-2. `citation_format`: Standardize bare unindented attribution lines to `{citation_style}` on a single clean line immediately after the extract. Do NOT touch quote body text.
+2. `citation_format`: Standardize bare unindented attribution lines to `{citation_style}` on a single clean line immediately after the extract. If the line is already wrapped in `''...''` without a leading `:`, only prepend `:` (never double-italicize into `:''''...''''`). Do NOT touch quote body text.
 3. `ocr_punctuation`: Fix indisputable OCR punctuation/garble inside quotes (e.g. period instead of comma before lowercase continuation `marriage.\\nand`, `Bahá’u’lláh. qtd. in`).
 4. `fused_page_word`: Distinguish two genuinely fused words across `{{{{page|...}}}}` (e.g. `modern{{{{page|...}}}}dance` -> `modern{{{{page|...}}}} dance`) from an intentional mid-word page break (e.g. `defile{{{{page|...}}}}ment` -> `"confidence": "SKIP"`, leave untouched!).
 

@@ -97,20 +97,41 @@ class TestCompilationCleaner(unittest.TestCase):
 
     def test_tier2_window_extraction_ibid_heading_cross_and_letter_fused(self):
         wt = (
+            "=== Alcohol ===\n"
+            "===={{o|1171}} First Extract ====\n"
             "\"Quote one.\"\n"
             ":(From a letter, 1925: Prohibition of Intoxicating Drinks)\n\n"
-            "=== New Section ===\n"
-            "\"Quote two.\"\n"
+            "===={{o|1172}} Second Extract ====\n"
+            "\"Quote one-b.\"\n"
             ":(From a letter, 1926: Ibid.)\n\n"
+            "=== New Section ===\n"
+            "===={{o|1173}} Third Extract ====\n"
+            "\"Quote two.\"\n"
+            ":(From a letter, 1927: Ibid.)\n\n"
             "modern{{page|10|file=A.pdf|page=10}}dance\n"
         )
         wins = extract_tier2_windows("Test/Page", wt, ["ibid", "fused_page_word"])
         ibid_wins = [w for w in wins if w["category"] == "ibid"]
         fused_wins = [w for w in wins if w["category"] == "fused_page_word"]
-        self.assertEqual(len(ibid_wins), 1)
-        self.assertTrue(ibid_wins[0]["crosses_heading"])
+        self.assertEqual(len(ibid_wins), 2)
+        self.assertFalse(ibid_wins[0]["crosses_heading"])
+        self.assertTrue(ibid_wins[1]["crosses_heading"])
         self.assertEqual(len(ibid_wins[0]["preceding_citations"]), 1)
         self.assertEqual(len(fused_wins), 1)
+
+    def test_citation_format_detects_on_behalf_long_and_italicized_unindented(self):
+        wt = (
+            "1. First quote.\n"
+            ":''Bahá’u’lláh, in Family Life 2''\n\n"
+            "2. Second quote.\n"
+            "''On behalf of Shoghi Effendi, letter dated 5/3/36 to individual believer, qtd. by the Universal House of Justice in a letter dated 2/6/73 to all National Spiritual Assemblies, in Messages from The Universal House of Justice 109–10''\n\n"
+            "3. Third quote.\n"
+            "‘Abdu’l-Bahá, newly translated tablet attached to letter dated 4/15/85 on behalf of the Universal House of Justice to Bahá’í Publishing Trust of the United States\n\n"
+            "4. Fourth quote.\n"
+            "On behalf of the Universal House of Justice, letter dated 12/31/73 to individual believer, in Lights of Guidance 264\n"
+        )
+        wins = extract_tier2_windows("Test/Unrestrained", wt, ["citation_format"], max_windows_per_page=50)
+        self.assertEqual(len(wins), 3)
 
     def test_patch_safety_and_sequential_apply(self):
         wt = (

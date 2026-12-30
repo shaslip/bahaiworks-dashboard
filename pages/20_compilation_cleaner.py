@@ -401,7 +401,7 @@ with tab_tier2:
     with c_lim1:
         t2_page_limit = st.number_input("Max Pages to Inspect", min_value=1, max_value=200, value=min(20, max(1, len(target_titles))))
     with c_lim2:
-        t2_win_per_page = st.number_input("Max Windows per Page", min_value=1, max_value=60, value=20)
+        t2_win_per_page = st.number_input("Max Windows per Page", min_value=1, max_value=250, value=100)
     with c_lim3:
         t2_pack_size = st.slider("Windows Packed per Gemini Call", min_value=1, max_value=12, value=5)
 
