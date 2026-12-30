@@ -12,14 +12,19 @@ from src.compilation_cleaner import (
     TIER1_RULES,
     apply_surgical_patches_to_wikitext,
     build_compact_diff_preview,
+    build_tier2_proposal_rows,
     build_unified_diff,
+    cancel_compilation_batch_job,
     discover_compilation_pages,
     extract_tier2_windows,
     fetch_category_compilation_roots,
     is_pdf_wrapper_page,
+    load_batch_job_registry,
     propose_compilation_llm_patches_packed,
+    refresh_compilation_batch_job,
     run_tier1_cleanup,
     scan_wikitext_defects,
+    submit_compilation_batch_job,
     validate_patch_safety,
 )
 from src.mediawiki_uploader import (
@@ -405,92 +410,145 @@ with tab_tier2:
     with c_lim3:
         t2_pack_size = st.slider("Windows Packed per Gemini Call", min_value=1, max_value=12, value=5)
 
-    if st.button(
-        "🧠 Generate Surgical Tier 2 LLM Patches",
-        type="primary",
-        disabled=(not target_titles or not t2_categories),
-    ):
-        batch_titles = target_titles[: int(t2_page_limit)]
-        with st.spinner(f"Extracting Tier 2 windows from {len(batch_titles)} page(s)..."):
-            wt_map = _fetch_queue_wikitext(batch_titles, force_refresh=False)
-            prepared: list[dict] = []
-            next_id = 0
-            for t in batch_titles:
-                raw_wt = wt_map.get(t, "")
-                if not raw_wt or (skip_pdf_wrappers and is_pdf_wrapper_page(raw_wt)):
-                    continue
-                wins = extract_tier2_windows(
-                    t, raw_wt, categories=t2_categories, window_radius=320, max_windows_per_page=int(t2_win_per_page)
-                )
-                for w in wins:
-                    w["id"] = next_id
-                    next_id += 1
-                    prepared.append(w)
+    t2_exec_mode = st.radio(
+        "Execution Mode",
+        [
+            "⚡ Interactive (Fast, standard pricing)",
+            "💸 Async Gemini Batch API (50% Off — submit now, poll & load results when done)",
+        ],
+        horizontal=True,
+        key="cc_t2_exec_mode",
+    )
+    use_async_batch = t2_exec_mode.startswith("💸")
 
-        if not prepared:
-            st.info("No Tier 2 defect windows found for the selected categories.")
-            st.session_state["cc_t2_proposals"] = []
-        else:
-            chunks = [prepared[i : i + int(t2_pack_size)] for i in range(0, len(prepared), int(t2_pack_size))]
-            prog = st.progress(0)
-            status = st.empty()
-            status.write(f"Sending **{len(prepared)}** window(s) in **{len(chunks)}** packed Gemini call(s)...")
+    def _prepare_tier2_windows(batch_titles: list[str]) -> tuple[list[dict], dict[str, str]]:
+        wt_map = _fetch_queue_wikitext(batch_titles, force_refresh=False)
+        prepared: list[dict] = []
+        next_id = 0
+        for t in batch_titles:
+            raw_wt = wt_map.get(t, "")
+            if not raw_wt or (skip_pdf_wrappers and is_pdf_wrapper_page(raw_wt)):
+                continue
+            wins = extract_tier2_windows(
+                t, raw_wt, categories=t2_categories, window_radius=320, max_windows_per_page=int(t2_win_per_page)
+            )
+            for w in wins:
+                w["id"] = next_id
+                next_id += 1
+                prepared.append(w)
+        return prepared, wt_map
 
-            patches_by_id: dict[int, dict] = {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                futs = [
-                    ex.submit(
-                        propose_compilation_llm_patches_packed,
-                        ch,
-                        ibid_mode,
-                        ibid_template,
-                        citation_style,
-                    )
-                    for ch in chunks
-                ]
-                for done_i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
-                    patches_by_id.update(fut.result())
-                    prog.progress(done_i / len(chunks))
-                    status.write(f"Completed packed call {done_i}/{len(chunks)}...")
+    if not use_async_batch:
+        if st.button(
+            "🧠 Generate Surgical Tier 2 LLM Patches",
+            type="primary",
+            disabled=(not target_titles or not t2_categories),
+        ):
+            batch_titles = target_titles[: int(t2_page_limit)]
+            with st.spinner(f"Extracting Tier 2 windows from {len(batch_titles)} page(s)..."):
+                prepared, wt_map = _prepare_tier2_windows(batch_titles)
 
-            rows_t2 = []
-            for item in prepared:
-                pid = item["id"]
-                t = item["title"]
-                raw_wt = wt_map.get(t, "")
-                patch = patches_by_id.get(
-                    pid,
-                    {"confidence": "ERROR", "category": item["category"], "summary": "Missing from LLM response", "find": "", "replace": ""},
-                )
-                find_s = patch.get("find", "")
-                rep_s = patch.get("replace", "")
-                conf = patch.get("confidence", "SKIP")
+            if not prepared:
+                st.info("No Tier 2 defect windows found for the selected categories.")
+                st.session_state["cc_t2_proposals"] = []
+            else:
+                chunks = [prepared[i : i + int(t2_pack_size)] for i in range(0, len(prepared), int(t2_pack_size))]
+                prog = st.progress(0)
+                status = st.empty()
+                status.write(f"Sending **{len(prepared)}** window(s) in **{len(chunks)}** packed Gemini call(s)...")
 
-                # Enforce LOW confidence if Ibid. crosses a section heading
-                if item["category"] == "ibid" and item.get("crosses_heading") and conf == "HIGH":
-                    conf = "LOW"
+                patches_by_id: dict[int, dict] = {}
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    futs = [
+                        ex.submit(
+                            propose_compilation_llm_patches_packed,
+                            ch,
+                            ibid_mode,
+                            ibid_template,
+                            citation_style,
+                        )
+                        for ch in chunks
+                    ]
+                    for done_i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
+                        patches_by_id.update(fut.result())
+                        prog.progress(done_i / len(chunks))
+                        status.write(f"Completed packed call {done_i}/{len(chunks)}...")
 
-                if conf not in ("SKIP", "ERROR"):
-                    ok, reason = validate_patch_safety(raw_wt, find_s, rep_s)
-                    if not ok:
-                        conf = reason
+                rows_t2 = build_tier2_proposal_rows(prepared, patches_by_id, wt_map)
+                st.session_state["cc_t2_proposals"] = rows_t2
+                status.success(f"Generated {len(rows_t2)} Tier 2 patch proposal(s) across {len(chunks)} Gemini call(s).")
+    else:
+        c_b1, c_b2 = st.columns([2, 1.5])
+        with c_b1:
+            batch_label = st.text_input(
+                "Batch Job Display Name (optional)",
+                placeholder="e.g. lights-of-guidance-ibid-sweep",
+                key="cc_t2_batch_label",
+            )
+        with c_b2:
+            st.write("")
+            submit_batch = st.button(
+                "💸 Submit Async Batch Job (50% Off)",
+                type="primary",
+                disabled=(not target_titles or not t2_categories),
+            )
+
+        if submit_batch:
+            batch_titles = target_titles[: int(t2_page_limit)]
+            with st.spinner(f"Extracting windows & submitting Gemini Batch job for {len(batch_titles)} page(s)..."):
+                prepared, _ = _prepare_tier2_windows(batch_titles)
+                if not prepared:
+                    st.info("No Tier 2 defect windows found for the selected categories.")
                 else:
-                    ok = False
+                    try:
+                        rec = submit_compilation_batch_job(
+                            prepared_windows=prepared,
+                            pack_size=int(t2_pack_size),
+                            ibid_mode=ibid_mode,
+                            ibid_template=ibid_template,
+                            citation_style=citation_style,
+                            display_name=batch_label.strip() or None,
+                        )
+                        st.success(
+                            f"Submitted Batch Job `{rec['job_name']}` ({rec['window_count']} windows in "
+                            f"{rec['chunk_count']} packed requests). Initial state: `{rec['state']}`."
+                        )
+                    except Exception as e:
+                        st.error(f"Batch submission failed: {e}")
 
-                rows_t2.append({
-                    "Approve": bool(ok and conf == "HIGH"),
-                    "Title": t,
-                    "Category": patch.get("category") or item["category"],
-                    "Confidence": conf,
-                    "Crosses Heading": bool(item.get("crosses_heading", False)),
-                    "Find (Exact)": find_s,
-                    "Replace (Surgical)": rep_s,
-                    "Summary": patch.get("summary", ""),
-                    "_preceding_citations": item.get("preceding_citations", []),
-                })
+        saved_jobs = load_batch_job_registry()
+        if saved_jobs:
+            st.markdown("##### 📦 Saved Async Batch Jobs")
+            job_options = {
+                f"{j.get('display_name', '')} | {j.get('state', '')} | {j.get('window_count', 0)} win | {j['job_name']}": j
+                for j in saved_jobs
+            }
+            chosen_job_label = st.selectbox("Select Batch Job", list(job_options.keys()), key="cc_t2_batch_sel")
+            chosen_job = job_options[chosen_job_label]
 
-            st.session_state["cc_t2_proposals"] = rows_t2
-            status.success(f"Generated {len(rows_t2)} Tier 2 patch proposal(s) across {len(chunks)} Gemini call(s).")
+            jb1, jb2 = st.columns([2, 1])
+            with jb1:
+                if st.button("🔄 Poll Status & Load Results into Approval Queue", key="cc_t2_batch_poll"):
+                    with st.spinner(f"Polling `{chosen_job['job_name']}`..."):
+                        try:
+                            state_str, patches_by_id, err_msg = refresh_compilation_batch_job(chosen_job["job_name"])
+                            if state_str in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"):
+                                job_titles = chosen_job.get("titles") or sorted({w["title"] for w in chosen_job.get("prepared", [])})
+                                wt_map = _fetch_queue_wikitext(job_titles, force_refresh=True)
+                                rows_t2 = build_tier2_proposal_rows(chosen_job.get("prepared", []), patches_by_id, wt_map)
+                                st.session_state["cc_t2_proposals"] = rows_t2
+                                st.success(f"✅ Job `{state_str}`! Loaded {len(rows_t2)} patch proposal(s) into the approval queue below.")
+                            else:
+                                st.info(f"Job state: `{state_str}`" + (f" — {err_msg}" if err_msg else ""))
+                        except Exception as e:
+                            st.error(f"Failed to poll batch job: {e}")
+            with jb2:
+                if st.button("🛑 Cancel Job", key="cc_t2_batch_cancel"):
+                    try:
+                        cancel_compilation_batch_job(chosen_job["job_name"])
+                        st.warning(f"Cancelled `{chosen_job['job_name']}`.")
+                    except Exception as e:
+                        st.error(f"Cancel failed: {e}")
 
     t2_props = st.session_state.get("cc_t2_proposals")
     if t2_props:

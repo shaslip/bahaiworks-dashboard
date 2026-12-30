@@ -158,6 +158,75 @@ class TestCompilationCleaner(unittest.TestCase):
         self.assertEqual(len(applied), 1)
         self.assertIn("{{ibid|Prohibition of Intoxicating Drinks}}", patched)
 
+    def test_async_batch_submit_poll_and_build_rows(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from src.compilation_cleaner import (
+            build_tier2_proposal_rows,
+            load_batch_job_registry,
+            refresh_compilation_batch_job,
+            submit_compilation_batch_job,
+        )
+
+        wt = "Quote.\n:(From a letter, 1926: Ibid.)\n"
+        prepared = [{
+            "id": 0,
+            "title": "Test/Page",
+            "category": "ibid",
+            "window": wt,
+            "preceding_citations": [":(From a letter, 1925: Compilation X)"],
+            "crosses_heading": False,
+        }]
+
+        fake_create_job = SimpleNamespace(name="batches/fake-123", state=SimpleNamespace(name="JOB_STATE_PENDING"))
+        fake_resp_json = json.dumps([{
+            "id": 0,
+            "find": ":(From a letter, 1926: Ibid.)",
+            "replace": ":(From a letter, 1926: {{ibid|Compilation X}})",
+            "category": "ibid",
+            "confidence": "HIGH",
+            "summary": "Annotate Ibid.",
+        }])
+        fake_done_job = SimpleNamespace(
+            name="batches/fake-123",
+            state=SimpleNamespace(name="JOB_STATE_SUCCEEDED"),
+            error=None,
+            dest=SimpleNamespace(
+                inlined_responses=[SimpleNamespace(response=SimpleNamespace(text=fake_resp_json))],
+                file_name=None,
+            ),
+        )
+
+        class _FakeBatches:
+            def create(self, **kwargs):
+                return fake_create_job
+
+            def get(self, name):
+                return fake_done_job
+
+        fake_client = SimpleNamespace(batches=_FakeBatches())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "batch_jobs.json"
+            with patch("src.compilation_cleaner.get_gemini_client", return_value=fake_client):
+                rec = submit_compilation_batch_job(prepared, pack_size=5, state_path=state_path)
+                self.assertEqual(rec["job_name"], "batches/fake-123")
+                self.assertEqual(len(load_batch_job_registry(state_path)), 1)
+
+                state_str, patches_by_id, err = refresh_compilation_batch_job("batches/fake-123", state_path=state_path)
+                self.assertEqual(state_str, "JOB_STATE_SUCCEEDED")
+                self.assertIsNone(err)
+                self.assertIn(0, patches_by_id)
+
+                rows = build_tier2_proposal_rows(prepared, patches_by_id, {"Test/Page": wt})
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0]["Approve"])
+                self.assertIn("{{ibid|Compilation X}}", rows[0]["Replace (Surgical)"])
+
 
 if __name__ == "__main__":
     unittest.main()

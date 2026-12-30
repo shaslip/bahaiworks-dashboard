@@ -1,11 +1,15 @@
 import difflib
 import json
 import re
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import json_repair
 import requests
 from google.genai import types
+
+from src.config import BASE_DIR
 
 from src.gemini_processor import (
     BLOCK_NONE_SAFETY_SETTINGS,
@@ -983,6 +987,226 @@ def propose_compilation_llm_patches_packed(
             }
             for it in items_chunk
         }
+
+
+# ==============================================================================
+# 6. ASYNC GEMINI BATCH API (50% OFF) — SUBMIT, POLL, LOAD & PERSIST
+# ==============================================================================
+
+BATCH_JOBS_STATE_PATH: Path = BASE_DIR / "compilation_batch_jobs.json"
+
+
+def _parse_packed_response_text(resp_text: str) -> dict[int, dict[str, Any]]:
+    """Parses a packed Gemini JSON array response into `{item_id: patch_dict}`."""
+    parsed = json_repair.loads(resp_text or "")
+    if isinstance(parsed, dict) and "items" in parsed:
+        parsed = parsed["items"]
+    if not isinstance(parsed, list):
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for obj in parsed:
+        if not isinstance(obj, dict) or "id" not in obj:
+            continue
+        try:
+            item_id = int(obj["id"])
+        except (ValueError, TypeError):
+            continue
+        out[item_id] = {
+            "find": str(obj.get("find", "")),
+            "replace": str(obj.get("replace", "")),
+            "category": str(obj.get("category", "")),
+            "confidence": str(obj.get("confidence", "MEDIUM")).upper(),
+            "summary": str(obj.get("summary", "Bot: Surgical compilation cleanup")),
+        }
+    return out
+
+
+def load_batch_job_registry(state_path: Path = BATCH_JOBS_STATE_PATH) -> list[dict[str, Any]]:
+    if not state_path.exists():
+        return []
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_batch_job_registry(jobs: list[dict[str, Any]], state_path: Path = BATCH_JOBS_STATE_PATH) -> None:
+    state_path.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def submit_compilation_batch_job(
+    prepared_windows: list[dict[str, Any]],
+    pack_size: int = 5,
+    ibid_mode: str = "template",
+    ibid_template: str = "{{ibid|RESOLVED_SOURCE}}",
+    citation_style: str = ":''...''",
+    display_name: str | None = None,
+    state_path: Path = BATCH_JOBS_STATE_PATH,
+) -> dict[str, Any]:
+    """
+    Submits packed Tier 2 prompts as an asynchronous Gemini Batch API job (50% discount)
+    using `types.InlinedRequest` and persists job metadata + windows locally so results
+    can be polled and loaded later even across Streamlit restarts.
+    """
+    if not prepared_windows:
+        raise ValueError("No Tier 2 windows provided for batch submission.")
+
+    chunks = [prepared_windows[i : i + pack_size] for i in range(0, len(prepared_windows), pack_size)]
+    inlined_reqs = [
+        types.InlinedRequest(
+            contents=_build_tier2_prompt(ch, ibid_mode, ibid_template, citation_style),
+            config=types.GenerateContentConfig(safety_settings=BLOCK_NONE_SAFETY_SETTINGS),
+        )
+        for ch in chunks
+    ]
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    label = display_name or f"compilation-cleaner-{ts}"
+
+    client = get_gemini_client(timeout_ms=180_000)
+    job = client.batches.create(
+        model=MODEL_NAME,
+        src=inlined_reqs,
+        config=types.CreateBatchJobConfig(display_name=label),
+    )
+
+    state_str = getattr(job.state, "name", str(job.state))
+    record: dict[str, Any] = {
+        "job_name": job.name,
+        "display_name": label,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "state": state_str,
+        "model": MODEL_NAME,
+        "window_count": len(prepared_windows),
+        "chunk_count": len(chunks),
+        "titles": sorted({w["title"] for w in prepared_windows}),
+        "prepared": prepared_windows,
+    }
+    registry = load_batch_job_registry(state_path)
+    registry.insert(0, record)
+    save_batch_job_registry(registry, state_path)
+    return record
+
+
+def refresh_compilation_batch_job(
+    job_name: str,
+    state_path: Path = BATCH_JOBS_STATE_PATH,
+) -> tuple[str, dict[int, dict[str, Any]], str | None]:
+    """
+    Polls a Gemini Batch API job, updates its persisted state, and if succeeded
+    parses all returned responses into `{item_id: patch_dict}`.
+    Returns `(state_str, patches_by_id, error_msg)`.
+    """
+    client = get_gemini_client(timeout_ms=120_000)
+    job = client.batches.get(name=job_name)
+    state_str = getattr(job.state, "name", str(job.state))
+    err_msg = str(job.error) if getattr(job, "error", None) else None
+
+    registry = load_batch_job_registry(state_path)
+    for rec in registry:
+        if rec.get("job_name") == job_name:
+            rec["state"] = state_str
+            rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+            break
+    save_batch_job_registry(registry, state_path)
+
+    patches_by_id: dict[int, dict[str, Any]] = {}
+    if state_str not in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"):
+        return state_str, patches_by_id, err_msg
+
+    dest = getattr(job, "dest", None)
+    if dest is None:
+        return state_str, patches_by_id, err_msg or "Batch job returned no destination payload."
+
+    inlined_resps = getattr(dest, "inlined_responses", None) or []
+    for ir in inlined_resps:
+        resp_obj = getattr(ir, "response", None)
+        if resp_obj is None:
+            continue
+        resp_text = getattr(resp_obj, "text", None) or ""
+        if resp_text:
+            patches_by_id.update(_parse_packed_response_text(resp_text))
+
+    # Fallback if Gemini stored output in a result file instead of inline
+    dest_file = getattr(dest, "file_name", None)
+    if not patches_by_id and dest_file:
+        raw_bytes = client.files.download(file=dest_file)
+        for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                cands = ((obj.get("response") or {}).get("candidates")) or []
+                parts = ((cands[0].get("content") or {}).get("parts")) if cands else []
+                txt = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+                if txt:
+                    patches_by_id.update(_parse_packed_response_text(txt))
+            except Exception:
+                continue
+
+    return state_str, patches_by_id, err_msg
+
+
+def cancel_compilation_batch_job(job_name: str, state_path: Path = BATCH_JOBS_STATE_PATH) -> str:
+    client = get_gemini_client(timeout_ms=60_000)
+    client.batches.cancel(name=job_name)
+    registry = load_batch_job_registry(state_path)
+    for rec in registry:
+        if rec.get("job_name") == job_name:
+            rec["state"] = "JOB_STATE_CANCELLED"
+            break
+    save_batch_job_registry(registry, state_path)
+    return "JOB_STATE_CANCELLED"
+
+
+def build_tier2_proposal_rows(
+    prepared: list[dict[str, Any]],
+    patches_by_id: dict[int, dict[str, Any]],
+    wt_map: dict[str, str],
+) -> list[dict[str, Any]]:
+    """
+    Validates raw LLM patches against live wikitext and builds the standardized
+    approval-queue rows for Tab 3 (shared by Interactive and Async Batch modes).
+    """
+    rows: list[dict[str, Any]] = []
+    for item in prepared:
+        pid = item["id"]
+        t = item["title"]
+        raw_wt = wt_map.get(t, "")
+        patch = patches_by_id.get(
+            pid,
+            {"confidence": "ERROR", "category": item["category"], "summary": "Missing from LLM response", "find": "", "replace": ""},
+        )
+        find_s = patch.get("find", "")
+        rep_s = patch.get("replace", "")
+        conf = patch.get("confidence", "SKIP")
+
+        if item["category"] == "ibid" and item.get("crosses_heading") and conf == "HIGH":
+            conf = "LOW"
+
+        if conf not in ("SKIP", "ERROR"):
+            ok, reason = validate_patch_safety(raw_wt, find_s, rep_s)
+            if not ok:
+                conf = reason
+        else:
+            ok = False
+
+        rows.append({
+            "Approve": bool(ok and conf == "HIGH"),
+            "Title": t,
+            "Category": patch.get("category") or item["category"],
+            "Confidence": conf,
+            "Crosses Heading": bool(item.get("crosses_heading", False)),
+            "Find (Exact)": find_s,
+            "Replace (Surgical)": rep_s,
+            "Summary": patch.get("summary", ""),
+            "_preceding_citations": item.get("preceding_citations", []),
+        })
+    return rows
+
+
 
 
 
