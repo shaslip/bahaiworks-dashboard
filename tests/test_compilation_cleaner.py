@@ -1,0 +1,143 @@
+import unittest
+
+from src.compilation_cleaner import (
+    apply_fix_fused_page_tags,
+    apply_fix_malformed_templates,
+    apply_join_line_break_hyphens,
+    apply_remove_mid_quote_headers,
+    apply_surgical_patches_to_wikitext,
+    apply_unwrap_hard_newlines,
+    extract_tier2_windows,
+    is_pdf_wrapper_page,
+    scan_wikitext_defects,
+    validate_patch_safety,
+)
+
+
+class TestCompilationCleaner(unittest.TestCase):
+    def test_remove_mid_quote_running_header_mid_sentence(self):
+        wt = (
+            "== The relationship of children to parents ==\n\n"
+            "Thereupon God’s call will be raised: “Thousand\n"
+            "{{page|123|file=Unrestranied_as_the_Wind.pdf|page=134}}\n"
+            "== Relationship of children to parents ==\n\n"
+            "upon thousand of what thou hast asked.\n"
+        )
+        cleaned, notes, cnt = apply_remove_mid_quote_headers(wt)
+        self.assertEqual(cnt, 1)
+        self.assertNotIn("== Relationship of children to parents ==", cleaned)
+        self.assertIn("== The relationship of children to parents ==", cleaned)
+        self.assertIn("{{page|123|file=Unrestranied_as_the_Wind.pdf|page=134}}\nupon thousand", cleaned)
+
+    def test_legitimate_repeated_heading_not_after_page_is_preserved(self):
+        wt = (
+            "=== Prayers ===\n\n"
+            "First prayer text.\n\n"
+            "=== Prayers ===\n\n"
+            "Second prayer text.\n"
+        )
+        cleaned, _, cnt = apply_remove_mid_quote_headers(wt)
+        self.assertEqual(cnt, 0)
+        self.assertEqual(cleaned, wt)
+
+    def test_join_line_break_hyphens_and_preserve_compounds(self):
+        wt = (
+            "It causes defile-\nment of the soul and self-\nsacrifice is praised.\n"
+            "Also defile-\n{{page|145|file=Unrestranied_as_the_Wind.pdf|page=156}}\nment here.\n"
+        )
+        cleaned, _, cnt = apply_join_line_break_hyphens(wt)
+        self.assertEqual(cnt, 2)
+        self.assertIn("defilement of the soul", cleaned)
+        self.assertIn("self-\nsacrifice", cleaned)
+        self.assertIn("defile{{page|145|file=Unrestranied_as_the_Wind.pdf|page=156}}ment here.", cleaned)
+
+    def test_fix_fused_page_tags_only_punctuation_preceded(self):
+        wt_punct = "end of sentence.{{page|146|file=Test.pdf|page=157}}Next sentence"
+        cleaned, _, cnt = apply_fix_fused_page_tags(wt_punct)
+        self.assertEqual(cnt, 1)
+        self.assertEqual(cleaned, "end of sentence.{{page|146|file=Test.pdf|page=157}} Next sentence")
+
+        wt_midword = "defile{{page|145|file=Test.pdf|page=156}}ment"
+        cleaned2, _, cnt2 = apply_fix_fused_page_tags(wt_midword)
+        self.assertEqual(cnt2, 0)
+        self.assertEqual(cleaned2, wt_midword)
+
+        wt_nl = "modern\n{{page|146|file=Test.pdf|page=157}}dance halls"
+        cleaned3, _, cnt3 = apply_fix_fused_page_tags(wt_nl)
+        self.assertEqual(cnt3, 0)
+        self.assertEqual(cleaned3, wt_nl)
+
+    def test_unwrap_hard_newlines_preserves_structure_and_citations(self):
+        wt = (
+            "{{header\n"
+            " | title = [[../]]\n"
+            "}}\n"
+            "3. Blessed is he who remembereth\n"
+            "his parents when communing with God.\n"
+            "The Báb, Selections from the Writings of the Báb 94\n\n"
+            "4. Second paragraph\n"
+            "continues here.\n"
+            ":''Bahá’u’lláh, in Family Life 2''\n"
+        )
+        cleaned, _, cnt = apply_unwrap_hard_newlines(wt)
+        self.assertEqual(cnt, 2)
+        self.assertIn("{{header\n | title = [[../]]\n}}", cleaned)
+        self.assertIn("3. Blessed is he who remembereth his parents when communing with God.\nThe Báb, Selections", cleaned)
+        self.assertIn("4. Second paragraph continues here.\n:''Bahá’u’lláh, in Family Life 2''", cleaned)
+
+    def test_malformed_templates_syntax_only_preserves_typography(self):
+        wt = "Bahá'í text {{page|12|file=Test.pdf|page=12} and {{o|1171}."
+        cleaned, _, cnt = apply_fix_malformed_templates(wt)
+        self.assertEqual(cnt, 2)
+        self.assertIn("Bahá'í text {{page|12|file=Test.pdf|page=12}} and {{o|1171}}.", cleaned)
+
+    def test_pdf_wrapper_detection(self):
+        self.assertTrue(is_pdf_wrapper_page("{{header|title=Book}}\n<pdf>File:Book.pdf</pdf>\n[[Category:Compilations]]"))
+        self.assertFalse(is_pdf_wrapper_page("== Chapter 1 ==\n" + ("Long prose text. " * 30)))
+
+    def test_tier2_window_extraction_ibid_heading_cross_and_letter_fused(self):
+        wt = (
+            "\"Quote one.\"\n"
+            ":(From a letter, 1925: Prohibition of Intoxicating Drinks)\n\n"
+            "=== New Section ===\n"
+            "\"Quote two.\"\n"
+            ":(From a letter, 1926: Ibid.)\n\n"
+            "modern{{page|10|file=A.pdf|page=10}}dance\n"
+        )
+        wins = extract_tier2_windows("Test/Page", wt, ["ibid", "fused_page_word"])
+        ibid_wins = [w for w in wins if w["category"] == "ibid"]
+        fused_wins = [w for w in wins if w["category"] == "fused_page_word"]
+        self.assertEqual(len(ibid_wins), 1)
+        self.assertTrue(ibid_wins[0]["crosses_heading"])
+        self.assertEqual(len(ibid_wins[0]["preceding_citations"]), 1)
+        self.assertEqual(len(fused_wins), 1)
+
+    def test_patch_safety_and_sequential_apply(self):
+        wt = (
+            "First {{page|10|file=Unrestranied.pdf|page=10}} line.\n"
+            ":(From a letter, 1926: Ibid.)\n"
+        )
+        ok, reason = validate_patch_safety(
+            wt,
+            "First {{page|10|file=Unrestranied.pdf|page=10}} line.",
+            "First {{page|10|file=Unrestrained.pdf|page=10}} line.",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "PAGE_TAG_MODIFIED")
+
+        patched, applied, errs = apply_surgical_patches_to_wikitext(
+            wt,
+            [{
+                "find": ":(From a letter, 1926: Ibid.)",
+                "replace": ":(From a letter, 1926: {{ibid|Prohibition of Intoxicating Drinks}})",
+                "summary": "Annotate Ibid.",
+            }],
+        )
+        self.assertEqual(errs, [])
+        self.assertEqual(len(applied), 1)
+        self.assertIn("{{ibid|Prohibition of Intoxicating Drinks}}", patched)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
