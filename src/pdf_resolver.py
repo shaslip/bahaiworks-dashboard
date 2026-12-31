@@ -128,3 +128,82 @@ def inspect_master_json(master_json_path, required_pages=None):
         result["is_ready"] = len(populated) > 0
 
     return result
+
+
+def parse_vol_issue_from_filename(filename):
+    """Extracts (volume, issue) strings from periodical filenames like Bahai_Canada_Vol2_No4-Series1.pdf."""
+    base = os.path.splitext(filename)[0]
+    m_vol_iss = re.search(
+        r'(?:Vol(?:ume)?[\s_.-]*(\d+))[\s_.-]*(?:No|Issue|Iss|Number)?[\s_.-]*(\d+(?:-\d+)?)',
+        base,
+        re.IGNORECASE,
+    )
+    if m_vol_iss:
+        return m_vol_iss.group(1), m_vol_iss.group(2)
+
+    m_iss = re.search(r'(?:No|Issue|Iss|Number)[\s_.-]*(\d+(?:-\d+)?)', base, re.IGNORECASE)
+    if m_iss:
+        return None, m_iss.group(1)
+
+    nums = re.findall(r'\d+(?:-\d+)?', base)
+    if len(nums) >= 2:
+        return nums[-2], nums[-1]
+    elif len(nums) == 1:
+        return None, nums[0]
+    return None, None
+
+
+def normalize_vol_iss_key(vol, iss):
+    """Normalizes (vol, iss) by stripping leading zeros so ('02', '04') matches ('2', '4')."""
+    if not iss:
+        return None
+    norm_vol = str(int(vol)) if (vol is not None and str(vol).isdigit()) else (str(vol).strip().lower() if vol else None)
+    iss_parts = [str(int(p)) if p.isdigit() else p.strip().lower() for p in str(iss).split('-')]
+    norm_iss = "-".join(iss_parts)
+    return (norm_vol, norm_iss)
+
+
+def build_vol_iss_pdf_index(local_pdf_map):
+    """Indexes local_pdf_map entries by normalized (vol, iss) -> list of (norm_key, pdf_path)."""
+    index = {}
+    for norm_key, pdf_path in local_pdf_map.items():
+        vol, iss = parse_vol_issue_from_filename(os.path.basename(pdf_path))
+        vi_key = normalize_vol_iss_key(vol, iss)
+        if vi_key is not None:
+            index.setdefault(vi_key, []).append((norm_key, pdf_path))
+    return index
+
+
+def resolve_local_pdf_for_wiki(wiki_pdf_name, local_pdf_map, vol_iss_index=None):
+    """
+    Matches a wiki `file=` PDF name against a folder-scoped local_pdf_map using 3 tiers:
+      1. Exact normalized filename match (lowercase, spaces -> underscores).
+      2. Trailing series-suffix stripped match (e.g. `-Series1` / `_Series2` before `.pdf`).
+      3. Unambiguous (volume, issue) fallback within the scanned folder (only when exactly 1 candidate matches).
+    Returns (matched_norm_key, pdf_path) or (None, None).
+    """
+    if not wiki_pdf_name or not local_pdf_map:
+        return None, None
+
+    lookup_key = wiki_pdf_name.lower().replace(" ", "_")
+
+    # Tier 1: Exact normalized match
+    if lookup_key in local_pdf_map:
+        return lookup_key, local_pdf_map[lookup_key]
+
+    # Tier 2: Strip trailing series suffix such as -Series1 or _Series_2 before .pdf
+    stripped_key = re.sub(r'[-_\s]*series[-_\s]*\d+(?=\.pdf$)', '', lookup_key, flags=re.IGNORECASE)
+    if stripped_key != lookup_key and stripped_key in local_pdf_map:
+        return stripped_key, local_pdf_map[stripped_key]
+
+    # Tier 3: Unambiguous (volume, issue) fallback within the current folder
+    if vol_iss_index is None:
+        vol_iss_index = build_vol_iss_pdf_index(local_pdf_map)
+    vol, iss = parse_vol_issue_from_filename(wiki_pdf_name)
+    vi_key = normalize_vol_iss_key(vol, iss)
+    if vi_key is not None:
+        candidates = vol_iss_index.get(vi_key, [])
+        if len(candidates) == 1:
+            return candidates[0]
+
+    return None, None

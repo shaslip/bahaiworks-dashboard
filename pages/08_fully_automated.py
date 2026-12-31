@@ -17,6 +17,7 @@ if project_root not in sys.path:
 
 # --- Imports ---
 from src.batch_worker import process_single_page, _fitz_lock
+from src.pdf_resolver import build_vol_iss_pdf_index, resolve_local_pdf_for_wiki
 from src.mediawiki_uploader import (
     upload_to_bahaiworks, 
     API_URL, 
@@ -722,6 +723,7 @@ def load_periodical_issues(input_folder, base_title, copyright_mode="1) Open (No
     local_pdf_map = build_local_pdf_map(input_folder)
     if not local_pdf_map:
         return None, "No PDF files found in the local directory."
+    vol_iss_index = build_vol_iss_pdf_index(local_pdf_map)
 
     wiki_pages = get_all_wiki_text_pages(base_title, session=session)
     struct_info = inspect_wiki_structure(base_title, wiki_pages, session=session)
@@ -754,10 +756,11 @@ def load_periodical_issues(input_folder, base_title, copyright_mode="1) Open (No
         page_count = 0
 
         if wiki_pdf_name:
-            lookup_key = wiki_pdf_name.lower().replace(" ", "_")
-            pdf_path = local_pdf_map.get(lookup_key)
+            matched_key, pdf_path = resolve_local_pdf_for_wiki(
+                wiki_pdf_name, local_pdf_map, vol_iss_index=vol_iss_index
+            )
             if pdf_path and os.path.exists(pdf_path):
-                matched_local_keys.add(lookup_key)
+                matched_local_keys.add(matched_key)
                 short_name = os.path.basename(pdf_path)
                 try:
                     with fitz.open(pdf_path) as doc:
@@ -1058,13 +1061,14 @@ if __name__ == '__main__':
                 base_page_wt = ""
                 live_wikitext = item["wikitext"]
 
-            wip_file_path = os.path.join(project_root, f"wip_{short_name}.txt")
+            temp_key = os.path.basename(wiki_pdf_name or short_name)
+            wip_file_path = os.path.join(project_root, f"wip_{temp_key}.txt")
             if not os.path.exists(wip_file_path) or item.get("is_new_issue"):
                 with open(wip_file_path, "w", encoding="utf-8") as f:
                     f.write(live_wikitext)
 
             pages_to_process = list(range(1, item["page_count"] + 1))
-            temp_master_path = os.path.join(project_root, f"temp_master_{short_name}.json")
+            temp_master_path = os.path.join(project_root, f"temp_master_{temp_key}.json")
             shared_results = {}
             if os.path.exists(temp_master_path):
                 try:

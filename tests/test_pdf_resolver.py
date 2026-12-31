@@ -6,11 +6,13 @@ import fitz
 
 from src.batch_worker import process_single_page
 from src.pdf_resolver import (
+    build_vol_iss_pdf_index,
     find_all_local_pdfs,
     find_local_pdf,
     format_pdf_candidate_label,
     get_pdf_page_count,
     inspect_master_json,
+    resolve_local_pdf_for_wiki,
     resolve_pdf_candidates,
 )
 
@@ -109,6 +111,43 @@ class TestPdfResolver(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(shared_results.get("10"), "")
             self.assertTrue(any("❌ SKIPPING Page 10" in m and "only 3 pages" in m for m in shared_logs))
+
+    def test_resolve_local_pdf_for_wiki_series_suffix_and_vol_issue_fallback(self):
+        local_map = {
+            "bahai_canada_vol2_no4.pdf": "/tmp/1979-1990_BC/Bahai_Canada_Vol2_No4.pdf",
+            "bahai_canada_vol10_no7.pdf": "/tmp/1979-1990_BC/Bahai_Canada_Vol10_No7.pdf",
+            "bc_vol03_no05.pdf": "/tmp/1979-1990_BC/BC_Vol03_No05.pdf",
+        }
+        vi_index = build_vol_iss_pdf_index(local_map)
+
+        # Tier 1: exact normalized match
+        k1, p1 = resolve_local_pdf_for_wiki("Bahai_Canada_Vol2_No4.pdf", local_map, vi_index)
+        self.assertEqual(k1, "bahai_canada_vol2_no4.pdf")
+        self.assertEqual(p1, local_map["bahai_canada_vol2_no4.pdf"])
+
+        # Tier 2: trailing -Series1 suffix stripped
+        k2, p2 = resolve_local_pdf_for_wiki("Bahai_Canada_Vol2_No4-Series1.pdf", local_map, vi_index)
+        self.assertEqual(k2, "bahai_canada_vol2_no4.pdf")
+        self.assertEqual(p2, local_map["bahai_canada_vol2_no4.pdf"])
+
+        k3, p3 = resolve_local_pdf_for_wiki("Bahai_Canada_Vol10_No7-Series1.pdf", local_map, vi_index)
+        self.assertEqual(k3, "bahai_canada_vol10_no7.pdf")
+        self.assertEqual(p3, local_map["bahai_canada_vol10_no7.pdf"])
+
+        # Tier 3: unambiguous (vol, iss) fallback with different prefix & leading zeros
+        k4, p4 = resolve_local_pdf_for_wiki("Bahai_Canada_Vol3_No5-Series1.pdf", local_map, vi_index)
+        self.assertEqual(k4, "bc_vol03_no05.pdf")
+        self.assertEqual(p4, local_map["bc_vol03_no05.pdf"])
+
+        # Ambiguous (vol, iss) within same folder must NOT guess
+        ambiguous_map = {
+            "bc_series1_vol4_no1.pdf": "/tmp/BC/BC_Series1_Vol4_No1.pdf",
+            "bc_series2_vol4_no1.pdf": "/tmp/BC/BC_Series2_Vol4_No1.pdf",
+        }
+        amb_index = build_vol_iss_pdf_index(ambiguous_map)
+        k5, p5 = resolve_local_pdf_for_wiki("Bahai_Canada_Vol4_No1.pdf", ambiguous_map, amb_index)
+        self.assertIsNone(k5)
+        self.assertIsNone(p5)
 
 
 if __name__ == "__main__":
