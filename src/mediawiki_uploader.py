@@ -555,13 +555,21 @@ def upload_to_bahaiworks(title, content, summary="Bot upload", check_exists=Fals
                 'bot': '1',
                 'format': 'json'
             }
-            response = session.post(API_URL, data=create_params, timeout=30)
-            if response.status_code == 429:
+            try:
+                response = session.post(API_URL, data=create_params, timeout=120)
+                if response.status_code in (429, 500, 502, 503, 504):
+                    attempt += 1
+                    if attempt >= 4:
+                        response.raise_for_status()
+                    time.sleep(5 * attempt)
+                    continue
+                data = response.json()
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, ValueError) as net_err:
                 attempt += 1
-                time.sleep(3 * attempt)
+                if attempt >= 4:
+                    raise net_err
+                time.sleep(5 * attempt)
                 continue
-
-            data = response.json()
 
             # Handle spam filter blocks returned under 'edit'
             edit_spam = data.get('edit', {}).get('spamblacklist')

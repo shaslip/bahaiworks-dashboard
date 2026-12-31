@@ -418,6 +418,8 @@ def ingest_periodical_batch_results(
     fallback_by_key: dict[tuple[int, int], str] = {}
 
     for s_idx, shard in enumerate(shards):
+        if shard.get("ingested"):
+            continue
         if progress_callback:
             progress_callback(
                 f"⬇️ Downloading shard {s_idx + 1} / {len(shards)}...",
@@ -452,7 +454,7 @@ def ingest_periodical_batch_results(
             except ValueError:
                 continue
 
-            if issue_pos not in issue_checkpoints:
+            if issue_pos not in issue_checkpoints or issues[issue_pos].get("uploaded"):
                 continue
 
             text, reason = _extract_text_from_batch_response_obj(obj)
@@ -465,6 +467,8 @@ def ingest_periodical_batch_results(
         shard["ingested"] = True
 
     for issue_pos, issue in enumerate(issues):
+        if issue.get("uploaded"):
+            continue
         ckpt = issue_checkpoints[issue_pos]
         if ckpt:
             _save_checkpoint_atomic(issue["temp_master_path"], ckpt)
