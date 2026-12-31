@@ -6,3 +6,5 @@ category_aliases.txt
 /book_cache/*
 *.json
 transcription_tmp/
+
+compilation_batch_jobs.json
