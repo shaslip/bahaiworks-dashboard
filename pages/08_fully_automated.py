@@ -910,13 +910,22 @@ def render_periodical_batch_panel():
                 )
                 st.caption(f"Created: {run.get('created_at', '')[:19]} UTC | {shard_summary}")
 
-                bc1, bc2, bc3, bc4 = st.columns([1.4, 2.4, 1.2, 1.0])
+                bc1, bc2, bc3, bc4, bc5 = st.columns([1.2, 1.3, 2.2, 1.0, 1.0])
                 with bc1:
-                    if st.button("🔄 Refresh Status", key=f"p08_bref_{run_id}", width='stretch'):
+                    if st.button("🔄 Refresh", key=f"p08_bref_{run_id}", width='stretch'):
                         with st.spinner("Polling Gemini Batch API..."):
                             refresh_periodical_batch_run(run_id)
                         st.rerun()
                 with bc2:
+                    if st.button(
+                        "🔁 Poll for Me",
+                        key=f"p08_bpoll_{run_id}",
+                        disabled=all_terminal,
+                        width='stretch',
+                        help="Polls every 60 seconds and automatically downloads, runs DocAI rescue, and uploads once all shards finish.",
+                    ):
+                        _poll_batch_until_ready(run_id, poll_interval_sec=60)
+                with bc3:
                     can_apply = all_terminal and succ_shards > 0 and uploaded_issues < len(issues)
                     if st.button(
                         "⬇️ Download, DocAI Rescue & Upload" if all_terminal else "⏳ Waiting for All Shards...",
@@ -926,15 +935,60 @@ def render_periodical_batch_panel():
                         width='stretch',
                     ):
                         _run_batch_download_and_upload(run_id)
-                with bc3:
+                with bc4:
                     if st.button("🛑 Cancel", key=f"p08_bcancel_{run_id}", disabled=all_terminal, width='stretch'):
                         with st.spinner("Cancelling active shards..."):
                             cancel_periodical_batch_run(run_id)
                         st.rerun()
-                with bc4:
+                with bc5:
                     if st.button("🗑️ Remove", key=f"p08_brem_{run_id}", width='stretch'):
                         remove_periodical_batch_run(run_id)
                         st.rerun()
+
+
+def _poll_batch_until_ready(run_id, poll_interval_sec=60):
+    """Polls a Batch Run every `poll_interval_sec` seconds and triggers download + upload as soon as all shards finish."""
+    st.info("🔁 Auto-polling Gemini Batch API. Reload or close this tab anytime to stop polling without affecting the Google Batch jobs.")
+    status_holder = st.empty()
+    countdown_holder = st.empty()
+
+    while True:
+        try:
+            updated_run = refresh_periodical_batch_run(run_id)
+        except Exception as e:
+            status_holder.warning(f"⚠️ Transient poll error ({e}). Will retry on next tick...")
+            for rem in range(poll_interval_sec, 0, -1):
+                countdown_holder.caption(f"Next check in {rem}s...")
+                time.sleep(1)
+            continue
+
+        shards = updated_run.get("shards", [])
+        succ_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"))
+        failed_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"))
+        all_terminal = bool(shards) and all(s.get("state") in BATCH_TERMINAL_STATES for s in shards)
+
+        shard_summary = ", ".join(
+            f"S{s.get('shard_index', 0) + 1}: `{s.get('state', '?').replace('JOB_STATE_', '')}` ({s.get('page_count', 0)}p)"
+            for s in shards
+        )
+        now_str = time.strftime("%H:%M:%S")
+        status_holder.markdown(
+            f"**Last checked at `{now_str}`** — Shards: **{succ_shards}/{len(shards)}** succeeded"
+            + (f" ({failed_shards} failed/cancelled)" if failed_shards else "")
+            + f"  \n{shard_summary}"
+        )
+
+        if all_terminal:
+            countdown_holder.empty()
+            if succ_shards > 0:
+                _run_batch_download_and_upload(run_id)
+            else:
+                st.error("❌ All shards ended without succeeding. Nothing to download.")
+            return
+
+        for rem in range(poll_interval_sec, 0, -1):
+            countdown_holder.caption(f"Next check in {rem}s...")
+            time.sleep(1)
 
 
 def _run_batch_download_and_upload(run_id):
@@ -1103,10 +1157,9 @@ if __name__ == '__main__':
             st.session_state["p08_editor_ver"] = st.session_state.get("p08_editor_ver", 0) + 1
             st.rerun()
 
-    render_periodical_batch_panel()
-
     if "p08_issues" not in st.session_state:
         st.info("👆 Enter the **Local PDF Folder** and **Base Wiki Title** above, then click **📥 Load Periodical** to populate the issue checklist.")
+        render_periodical_batch_panel()
         st.stop()
 
     issues_list = st.session_state["p08_issues"]
@@ -1280,13 +1333,15 @@ if __name__ == '__main__':
             st.success(
                 f"🎉 Submitted Batch Run `{rec['run_id']}`: **{len(rec['shards'])}** shard(s), "
                 f"**{rec['submitted_pages']}** page(s) submitted ({rec['cached_pages']} already cached). "
-                f"Track progress in the **📦 Async Gemini Batch Jobs** panel above."
+                f"Track progress in the **📦 Async Gemini Batch Jobs** panel below."
             )
             time.sleep(1.5)
             st.rerun()
         except Exception as e:
             st.error(f"❌ Batch submission failed: {e}")
             st.stop()
+
+    render_periodical_batch_panel()
 
     # --- Step 4: Continuous 100-Worker Cross-Issue Pool ---
     if start_btn:
