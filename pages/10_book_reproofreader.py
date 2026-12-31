@@ -35,6 +35,15 @@ from src.processor import analyze_split_boundaries, split_pdf_doubles
 from src.calibration import calculate_start_offset
 from src.ocr_engine import OcrEngine, OcrConfig
 from src.text_processing import parse_text_file, find_best_match_for_title
+from src.pdf_resolver import (
+    normalize_filename,
+    find_all_local_pdfs,
+    find_local_pdf,
+    resolve_pdf_candidates,
+    get_pdf_page_count,
+    format_pdf_candidate_label,
+    inspect_master_json,
+)
 
 # --- Configuration ---
 if 'GEMINI_API_KEY' not in os.environ:
@@ -534,35 +543,10 @@ def build_sequential_route_map(subpages, session, input_folder):
 
     return route_map, master_pdf_filename, wikitext_cache, ordered_subpages, proofread_count
 
-def normalize_filename(name):
-    """Normalizes spaces/underscores, strips accents/punctuation, and lowercases for fuzzy matching."""
-    base, ext = os.path.splitext(name)
-    nfkd = unicodedata.normalize('NFKD', base)
-    ascii_str = "".join([c for c in nfkd if not unicodedata.combining(c)])
-    # Strip commas, colons, apostrophes, and other punctuation
-    ascii_str = re.sub(r"[,:;.'’‘`!?\-\(\)\[\]]", "", ascii_str)
-    clean_base = re.sub(r"[\s_]+", "_", ascii_str.lower()).strip("_")
-    return clean_base + ext.lower()
-
-def find_local_pdf(filename, root_folder):
-    if not filename or not root_folder or not os.path.exists(root_folder):
-        return None
-    target_norm = normalize_filename(filename)
-    for dirpath, _, filenames in os.walk(root_folder):
-        for f in filenames:
-            if f.lower() == filename.lower() or normalize_filename(f) == target_norm:
-                return os.path.join(dirpath, f)
-    return None
-
 def resolve_pdf_path(state, root_folder):
-    """Returns custom_pdf_path from state if valid, otherwise searches root_folder."""
-    custom_path = state.get("custom_pdf_path")
-    if custom_path and os.path.isfile(custom_path):
-        return custom_path
-    master_pdf = state.get("master_pdf")
-    if master_pdf:
-        return find_local_pdf(master_pdf, root_folder)
-    return None
+    """Returns custom_pdf_path from state if valid, or the single unambiguous match in root_folder."""
+    resolved, _ = resolve_pdf_candidates(state, root_folder)
+    return resolved
 
 def render_ocr_telemetry(pages_to_process, page_futures, shared_results, shared_log_list, ui_holders):
     """Updates the live metric cards, straggler radar, full-height color-coded page grid, and filtered warning log."""
@@ -775,7 +759,7 @@ def reset_book_cache(book_title, root_folder):
     state_to_delete = load_book_state(safe_t)
     master_pdf = state_to_delete.get("master_pdf")
     if master_pdf:
-        local_pdf_path = find_local_pdf(master_pdf, root_folder)
+        local_pdf_path = resolve_pdf_path(state_to_delete, root_folder)
         if local_pdf_path:
             pdf_dir = os.path.dirname(local_pdf_path)
             for sp in state_to_delete.get("subpages", []):
@@ -1577,26 +1561,52 @@ with tab_main:
                     continue
                 
                 # --- AUTO STEP 2: Generate Master JSON ---
-                local_pdf_path = resolve_pdf_path(state, input_folder)
+                local_pdf_path, pdf_candidates = resolve_pdf_candidates(state, input_folder)
                 if not local_pdf_path:
-                    log_container.error(f"❌ Local PDF not found for '{master_pdf_filename}'. Marking ERROR and skipping.")
-                    queue_data[target_book]["status"] = "ERROR: Missing PDF"
+                    if len(pdf_candidates) > 1:
+                        cand_lines = "\n".join(f"  - `{format_pdf_candidate_label(c)}`" for c in pdf_candidates)
+                        log_container.error(
+                            f"❌ Multiple local PDFs match '{master_pdf_filename}'. "
+                            f"Please choose the correct PDF in '1 Book (Test)' mode:\n{cand_lines}"
+                        )
+                        queue_data[target_book]["status"] = f"ERROR: Multiple PDFs match ({len(pdf_candidates)})"
+                    else:
+                        log_container.error(f"❌ Local PDF not found for '{master_pdf_filename}'. Marking ERROR and skipping.")
+                        queue_data[target_book]["status"] = "ERROR: Missing PDF"
                     save_queue(queue_data)
                     continue
                     
                 pdf_dir = os.path.dirname(local_pdf_path)
                 master_json_path = os.path.join(pdf_dir, f"master_{master_pdf_filename}.json")
-                
-                if not os.path.exists(master_json_path):
-                    log_container.write(f"⚙️ Generating Master JSON for {master_pdf_filename}...")
-                    all_mapped_pages = set()
-                    page_to_chapter = {}
-                    for ch in selected_subpages:
-                        ch_short = ch.split("/")[-1].strip()
-                        for p in route_map.get(ch, {}).get("pdf_pages", []):
-                            all_mapped_pages.add(p["pdf_num"])
-                            page_to_chapter[p["pdf_num"]] = ch_short
-                    pages_to_process = sorted(list(all_mapped_pages))
+
+                all_mapped_pages = set()
+                page_to_chapter = {}
+                for ch in selected_subpages:
+                    ch_short = ch.split("/")[-1].strip()
+                    for p in route_map.get(ch, {}).get("pdf_pages", []):
+                        all_mapped_pages.add(p["pdf_num"])
+                        page_to_chapter[p["pdf_num"]] = ch_short
+                pages_to_process = sorted(list(all_mapped_pages))
+
+                master_info = inspect_master_json(master_json_path, pages_to_process)
+
+                if not master_info["is_ready"]:
+                    if master_info["exists"]:
+                        log_container.warning(
+                            f"⚠️ Existing Master JSON for {master_pdf_filename} has 0/{len(pages_to_process)} mapped pages. Re-generating..."
+                        )
+                    else:
+                        log_container.write(f"⚙️ Generating Master JSON for {master_pdf_filename}...")
+
+                    pdf_page_count = get_pdf_page_count(local_pdf_path)
+                    if pages_to_process and pdf_page_count is not None and max(pages_to_process) > pdf_page_count:
+                        log_container.error(
+                            f"❌ PDF page count mismatch for '{local_pdf_path}': PDF has only {pdf_page_count} page(s), "
+                            f"but chapters map up to page {max(pages_to_process)}. Marking ERROR and skipping."
+                        )
+                        queue_data[target_book]["status"] = f"ERROR: PDF has {pdf_page_count} pages (need {max(pages_to_process)})"
+                        save_queue(queue_data)
+                        continue
                     
                     temp_master_path = os.path.join(pdf_dir, f"temp_master_{master_pdf_filename}.json")
                     shared_results = {}
@@ -1687,7 +1697,16 @@ with tab_main:
                     master_data = {
                         str(k): shared_results[str(k)]
                         for k in sorted((int(x) for x in shared_results.keys()))
+                        if isinstance(shared_results[str(k)], str) and shared_results[str(k)].strip()
                     }
+                    if not master_data:
+                        log_container.error(
+                            f"❌ OCR produced 0 valid pages for '{local_pdf_path}'. "
+                            f"Refusing to save empty Master JSON. Marking ERROR and skipping."
+                        )
+                        queue_data[target_book]["status"] = "ERROR: OCR produced 0 pages"
+                        save_queue(queue_data)
+                        continue
                     with open(master_json_path, 'w', encoding='utf-8') as f:
                         json.dump(master_data, f, indent=4)
                     if os.path.exists(temp_master_path):
@@ -1718,6 +1737,7 @@ with tab_main:
                     # --- AUTO STEP 3: Offline Batch Processing (No Splits Needed) ---
                     log_container.write("💾 Processing subpages locally...")
                     subpages_to_process = [sp for sp in selected_subpages if sp not in state.get("completed_subpages", [])]
+                    auto_step3_failed = False
                     
                     for active_chapter in subpages_to_process:
                         current_wikitext_for_year = state["wikitext_cache"].get(active_chapter, "")
@@ -1728,7 +1748,20 @@ with tab_main:
                         page_data = state["route_map"].get(active_chapter, {})
                         pdf_targets = page_data.get("pdf_pages", [])
                         pages_to_process_ch = [t["pdf_num"] for t in pdf_targets]
-                        all_extracted_text = {int(p): master_data[str(p)] for p in pages_to_process_ch if str(p) in master_data}
+                        all_extracted_text = {
+                            int(p): master_data[str(p)]
+                            for p in pages_to_process_ch
+                            if str(p) in master_data and isinstance(master_data[str(p)], str) and master_data[str(p)].strip()
+                        }
+                        if pages_to_process_ch and not all_extracted_text:
+                            log_container.error(
+                                f"❌ Master JSON has 0/{len(pages_to_process_ch)} pages for `{active_chapter}`. "
+                                f"Aborting book to avoid stamping `{{{{ps|1}}}}` on unproofread text."
+                            )
+                            queue_data[target_book]["status"] = "ERROR: Master JSON missing chapter pages"
+                            save_queue(queue_data)
+                            auto_step3_failed = True
+                            break
                         
                         # Inject current chapter text
                         current_wikitext = state["wikitext_cache"].get(active_chapter, "")
@@ -1760,6 +1793,9 @@ with tab_main:
                             
                         state["completed_subpages"].append(active_chapter)
                         save_book_state(safe_title, state)
+
+                    if auto_step3_failed:
+                        continue
                         
                     # --- AUTO STEP 4: Wiki Upload ---
                     log_container.write("🌐 No split logic required. Auto-uploading to Wiki in parallel...")
@@ -2019,47 +2055,121 @@ with tab_main:
     st.divider()
     st.subheader("Step 2: Generate Master JSON")
 
-    local_pdf_path = resolve_pdf_path(state, input_folder)
+    def _save_selected_pdf_path(chosen_path):
+        state["custom_pdf_path"] = chosen_path
+        save_book_state(safe_title, state)
+        # Also write out initial chapter .txt files if missing
+        new_pdf_dir = os.path.dirname(chosen_path)
+        for sp in state.get("subpages", []):
+            safe_sp = sp.replace("/", "_")
+            ch_file_path = os.path.join(new_pdf_dir, f"{safe_sp}.txt")
+            if not os.path.exists(ch_file_path):
+                with open(ch_file_path, "w", encoding="utf-8") as f:
+                    f.write(state.get("wikitext_cache", {}).get(sp, ""))
+
+    local_pdf_path, pdf_candidates = resolve_pdf_candidates(state, input_folder)
     pdf_dir = os.path.dirname(local_pdf_path) if local_pdf_path else ""
     master_json_path = os.path.join(pdf_dir, f"master_{state.get('master_pdf')}.json") if pdf_dir else ""
-    master_json_exists = os.path.exists(master_json_path) if master_json_path else False
+    master_info = inspect_master_json(master_json_path, selected_pdf_pages)
+    master_json_ready = master_info["is_ready"]
+    max_mapped_page = max(selected_pdf_pages) if selected_pdf_pages else 0
 
     if not local_pdf_path:
-        st.error(
-            f"❌ **Local PDF Not Found:** Could not locate `{state.get('master_pdf')}` "
-            f"inside `{input_folder}`."
-        )
+        if len(pdf_candidates) > 1:
+            st.warning(
+                f"⚠️ **Multiple Matching PDFs Found ({len(pdf_candidates)}):** "
+                f"Found more than one local PDF matching `{state.get('master_pdf')}` inside `{input_folder}` "
+                f"(selected chapters map up to page **{max_mapped_page}**). Choose which PDF to use:"
+            )
+            chosen_candidate = st.radio(
+                "Select Local PDF",
+                options=pdf_candidates,
+                format_func=format_pdf_candidate_label,
+                key=f"pdf_candidate_radio_{safe_title}",
+            )
+            if st.button("💾 Use Selected PDF", type="primary"):
+                _save_selected_pdf_path(chosen_candidate)
+                st.rerun()
+        else:
+            st.error(
+                f"❌ **Local PDF Not Found:** Could not locate `{state.get('master_pdf')}` "
+                f"inside `{input_folder}`."
+            )
+
         col_p1, col_p2 = st.columns([4, 1])
         with col_p1:
             manual_pdf_input = st.text_input(
-                "Paste Direct Full Path to Local PDF:",
+                "Or Paste Direct Full Path to Local PDF:",
                 value=state.get("custom_pdf_path", ""),
                 placeholder="/media/sarah/4TB/Projects/.../Book.pdf"
             )
         with col_p2:
             st.write("")
             st.write("")
-            if st.button("💾 Save PDF Path", type="primary", width='stretch'):
+            if st.button("💾 Save PDF Path", width='stretch'):
                 clean_path = manual_pdf_input.strip().strip('"').strip("'")
                 if os.path.isfile(clean_path):
-                    state["custom_pdf_path"] = clean_path
-                    save_book_state(safe_title, state)
-                    
-                    # Also write out initial chapter .txt files if missing
-                    new_pdf_dir = os.path.dirname(clean_path)
-                    for sp in state.get("subpages", []):
-                        safe_sp = sp.replace("/", "_")
-                        ch_file_path = os.path.join(new_pdf_dir, f"{safe_sp}.txt")
-                        if not os.path.exists(ch_file_path):
-                            with open(ch_file_path, "w", encoding="utf-8") as f:
-                                f.write(state.get("wikitext_cache", {}).get(sp, ""))
+                    _save_selected_pdf_path(clean_path)
                     st.rerun()
                 else:
                     st.error(f"File does not exist at: `{clean_path}`")
         st.stop()
-    elif master_json_exists:
-        st.caption(f"📁 Using PDF: `{local_pdf_path}`")
-        st.success(f"✅ Master JSON already exists for {state['master_pdf']}!")
+    pdf_page_count = get_pdf_page_count(local_pdf_path)
+    page_count_note = f" ({pdf_page_count} pages)" if pdf_page_count is not None else ""
+    st.caption(f"📁 Using PDF: `{local_pdf_path}`{page_count_note}")
+
+    if pdf_page_count is not None and max_mapped_page > pdf_page_count:
+        st.error(
+            f"❌ **PDF Page Count Mismatch:** Selected PDF has only **{pdf_page_count}** page(s), "
+            f"but the selected chapters map up to page **{max_mapped_page}**. "
+            f"Use **Change PDF Path** below to select the correct PDF."
+        )
+
+    with st.expander(
+        f"📂 Change PDF Path ({len(pdf_candidates)} matching file(s) found)" if len(pdf_candidates) > 1 else "📂 Change PDF Path",
+        expanded=(pdf_page_count is not None and max_mapped_page > pdf_page_count)
+    ):
+        if len(pdf_candidates) > 1:
+            default_idx = pdf_candidates.index(local_pdf_path) if local_pdf_path in pdf_candidates else 0
+            switched_candidate = st.radio(
+                "Choose from matching PDFs:",
+                options=pdf_candidates,
+                index=default_idx,
+                format_func=format_pdf_candidate_label,
+                key=f"pdf_switch_radio_{safe_title}",
+            )
+            if st.button("💾 Switch to Selected PDF", key=f"btn_switch_pdf_{safe_title}"):
+                _save_selected_pdf_path(switched_candidate)
+                st.rerun()
+        col_cp1, col_cp2 = st.columns([4, 1])
+        with col_cp1:
+            override_pdf_input = st.text_input(
+                "Or Paste Direct Full Path to Local PDF:",
+                value=local_pdf_path,
+                key=f"override_pdf_input_{safe_title}",
+            )
+        with col_cp2:
+            st.write("")
+            st.write("")
+            if st.button("💾 Save Path", key=f"btn_override_pdf_{safe_title}", width='stretch'):
+                clean_path = override_pdf_input.strip().strip('"').strip("'")
+                if os.path.isfile(clean_path):
+                    _save_selected_pdf_path(clean_path)
+                    st.rerun()
+                else:
+                    st.error(f"File does not exist at: `{clean_path}`")
+
+    if master_json_ready:
+        if master_info["missing_pages"]:
+            st.warning(
+                f"⚠️ Master JSON exists for `{state['master_pdf']}`, with **{master_info['matched_pages']} / {len(selected_pdf_pages)}** "
+                f"selected pages populated ({len(master_info['missing_pages'])} missing)."
+            )
+        else:
+            st.success(
+                f"✅ Master JSON already exists for {state['master_pdf']} "
+                f"({master_info['matched_pages']} / {len(selected_pdf_pages)} selected pages populated)!"
+            )
         with st.expander("Re-generate Master JSON"):
             st.warning("Only do this if you need to re-OCR the selected chapters. This will overwrite the existing file.")
             col_gen, col_stop = st.columns([1, 1])
@@ -2073,10 +2183,16 @@ with tab_main:
                     st.warning("Execution stopped.")
                     st.stop()
     else:
-        st.info(
-            f"Master JSON not found for `{state['master_pdf']}`. "
-            f"This step will OCR **{len(selected_pdf_pages)}** mapped PDF page(s) across **{len(selected_subpages)}** selected chapter(s)."
-        )
+        if master_info["exists"]:
+            st.warning(
+                f"⚠️ Existing Master JSON at `{master_json_path}` contains **0 / {len(selected_pdf_pages)}** "
+                f"of the selected pages (empty or from another file). Please generate it below."
+            )
+        else:
+            st.info(
+                f"Master JSON not found for `{state['master_pdf']}`. "
+                f"This step will OCR **{len(selected_pdf_pages)}** mapped PDF page(s) across **{len(selected_subpages)}** selected chapter(s)."
+            )
         col_gen, col_stop = st.columns([1, 1])
         with col_gen:
             regenerate_master = st.button(
@@ -2089,7 +2205,7 @@ with tab_main:
                 st.warning("Execution stopped.")
                 st.stop()
 
-    if master_json_path and (not master_json_exists and locals().get('regenerate_master', False) or locals().get('regenerate_master', False)):
+    if master_json_path and locals().get('regenerate_master', False):
         pages_to_process = selected_pdf_pages
 
         if not pages_to_process:
@@ -2131,6 +2247,15 @@ with tab_main:
             shared_log_list = []
 
             pdf_doc = fitz.open(local_pdf_path)
+            if max(pages_to_process) > len(pdf_doc):
+                actual_len = len(pdf_doc)
+                pdf_doc.close()
+                master_log.error(
+                    f"❌ PDF page count mismatch: `{local_pdf_path}` only has **{actual_len}** page(s), "
+                    f"but selected chapters require up to page **{max(pages_to_process)}**. "
+                    f"Please select the correct PDF above."
+                )
+                st.stop()
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=100)
             page_futures = {
                 page_num: executor.submit(
@@ -2171,7 +2296,14 @@ with tab_main:
             master_data = {
                 str(k): shared_results[str(k)]
                 for k in sorted((int(x) for x in shared_results.keys()))
+                if isinstance(shared_results[str(k)], str) and shared_results[str(k)].strip()
             }
+            if not master_data:
+                master_log.error(
+                    "❌ OCR completed with **0** valid pages. Refusing to save an empty Master JSON. "
+                    "Check the selected PDF and error log above."
+                )
+                st.stop()
             
             with open(master_json_path, 'w', encoding='utf-8') as f:
                 json.dump(master_data, f, indent=4)
@@ -2182,7 +2314,7 @@ with tab_main:
             st.rerun()
 
     # Halt execution if Master JSON is not complete
-    if not master_json_exists:
+    if not master_json_ready:
         st.stop()
 
     # --- STEP 3 & 4: AUTOMATED BATCH PROCESSING & WIKI UPLOAD ---
@@ -2321,10 +2453,19 @@ with tab_main:
                 # --- TEXT EXTRACTION FROM PRE-LOADED JSON ---
                 all_extracted_text = {}
                 for p_num in pages_to_process:
-                    if str(p_num) in master_data:
-                        all_extracted_text[int(p_num)] = master_data[str(p_num)]
+                    val = master_data.get(str(p_num))
+                    if isinstance(val, str) and val.strip():
+                        all_extracted_text[int(p_num)] = val
                     else:
                         log_container.warning(f"⚠️ Page {p_num} missing from master JSON.")
+
+                if pages_to_process and not all_extracted_text:
+                    log_container.error(
+                        f"❌ Master JSON contains 0 of the {len(pages_to_process)} mapped page(s) for `{active_chapter}`. "
+                        f"Halting so `{{{{ps|1}}}}` is not stamped onto unproofread text. "
+                        f"Please verify the selected PDF and re-generate the Master JSON in Step 2."
+                    )
+                    st.stop()
 
                 # --- TARGETED LLM SPLIT LOGIC ---
                 # 1. Identify all "ghost chapters" (no mapped pages)

@@ -54,7 +54,24 @@ def process_single_page(page_num, pdf_path, ocr_strategy, temp_file_path, shared
 
     img = get_page_image_data(pdf_path, page_num)
     if img is None:
-        return True
+        doc_pages = None
+        if isinstance(pdf_path, fitz.Document):
+            with _fitz_lock:
+                if not pdf_path.is_closed:
+                    doc_pages = len(pdf_path)
+        detail = (
+            f"Page {page_num} out of range (PDF has only {doc_pages} pages)"
+            if doc_pages is not None
+            else f"Could not render Page {page_num} (out of range or unreadable PDF)"
+        )
+        with file_lock:
+            _log(f"❌ SKIPPING Page {page_num} due to failure: {detail}")
+            shared_results[str(page_num)] = ""
+            atomic_tmp = f"{temp_file_path}.tmp"
+            with open(atomic_tmp, "w", encoding="utf-8") as f:
+                json.dump(shared_results, f)
+            os.replace(atomic_tmp, temp_file_path)
+        return False
 
     final_text = ""
 
