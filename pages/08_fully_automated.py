@@ -18,6 +18,16 @@ if project_root not in sys.path:
 # --- Imports ---
 from src.batch_worker import process_single_page, _fitz_lock
 from src.pdf_resolver import build_vol_iss_pdf_index, resolve_local_pdf_for_wiki
+from src.periodical_batch import (
+    TERMINAL_STATES as BATCH_TERMINAL_STATES,
+    cancel_periodical_batch_run,
+    ingest_periodical_batch_results,
+    load_periodical_batch_registry,
+    mark_batch_issue_uploaded,
+    refresh_periodical_batch_run,
+    remove_periodical_batch_run,
+    submit_periodical_batch_run,
+)
 from src.mediawiki_uploader import (
     upload_to_bahaiworks, 
     API_URL, 
@@ -868,6 +878,175 @@ def load_periodical_issues(input_folder, base_title, copyright_mode="1) Open (No
 
     return issues, None
 
+
+def render_periodical_batch_panel():
+    """Renders the persistent Async Gemini Batch Jobs manager (works across Streamlit restarts)."""
+    runs = load_periodical_batch_registry()
+    if not runs:
+        return
+
+    with st.expander(f"📦 Async Gemini Batch Jobs ({len(runs)} saved)", expanded=True):
+        for run in runs:
+            run_id = run["run_id"]
+            shards = run.get("shards", [])
+            issues = run.get("issues", [])
+            succ_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"))
+            failed_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"))
+            all_terminal = bool(shards) and all(s.get("state") in BATCH_TERMINAL_STATES for s in shards)
+            uploaded_issues = sum(1 for iss in issues if iss.get("uploaded"))
+
+            with st.container(border=True):
+                st.markdown(
+                    f"**`{run.get('display_name', run_id)}`** — "
+                    f"`{run.get('base_title', '')}` | "
+                    f"**{len(issues)}** issues (**{run.get('submitted_pages', 0)}** submitted / **{run.get('total_pages', 0)}** total pages) | "
+                    f"Shards: **{succ_shards}/{len(shards)}** succeeded"
+                    + (f" ({failed_shards} failed/cancelled)" if failed_shards else "")
+                    + f" | Uploaded: **{uploaded_issues}/{len(issues)}**"
+                )
+                shard_summary = ", ".join(
+                    f"S{s.get('shard_index', 0) + 1}: `{s.get('state', '?').replace('JOB_STATE_', '')}` ({s.get('page_count', 0)}p)"
+                    for s in shards
+                )
+                st.caption(f"Created: {run.get('created_at', '')[:19]} UTC | {shard_summary}")
+
+                bc1, bc2, bc3, bc4 = st.columns([1.4, 2.4, 1.2, 1.0])
+                with bc1:
+                    if st.button("🔄 Refresh Status", key=f"p08_bref_{run_id}", width='stretch'):
+                        with st.spinner("Polling Gemini Batch API..."):
+                            refresh_periodical_batch_run(run_id)
+                        st.rerun()
+                with bc2:
+                    can_apply = all_terminal and succ_shards > 0 and uploaded_issues < len(issues)
+                    if st.button(
+                        "⬇️ Download, DocAI Rescue & Upload" if all_terminal else "⏳ Waiting for All Shards...",
+                        key=f"p08_bapply_{run_id}",
+                        type="primary",
+                        disabled=not can_apply,
+                        width='stretch',
+                    ):
+                        _run_batch_download_and_upload(run_id)
+                with bc3:
+                    if st.button("🛑 Cancel", key=f"p08_bcancel_{run_id}", disabled=all_terminal, width='stretch'):
+                        with st.spinner("Cancelling active shards..."):
+                            cancel_periodical_batch_run(run_id)
+                        st.rerun()
+                with bc4:
+                    if st.button("🗑️ Remove", key=f"p08_brem_{run_id}", width='stretch'):
+                        remove_periodical_batch_run(run_id)
+                        st.rerun()
+
+
+def _run_batch_download_and_upload(run_id):
+    """Downloads batch outputs, runs DocAI fallback on any blocked/missing pages, and uploads all issues."""
+    prog = st.progress(0)
+    status_box = st.container(border=True)
+    log_area = st.empty()
+
+    def _cb(msg, pct):
+        log_area.info(msg)
+        prog.progress(min(1.0, max(0.0, pct)))
+
+    updated_run, ingested_cnt, fallback_items = ingest_periodical_batch_results(run_id, progress_callback=_cb)
+    issues = updated_run.get("issues", [])
+    copyright_mode = updated_run.get("copyright_mode", "1) Open (No tag)")
+
+    # Run DocAI fallback ONLY for pages blocked/failed in Gemini Batch
+    if fallback_items:
+        status_box.warning(f"🤖 Running DocAI fallback for **{len(fallback_items)}** blocked/missing page(s)...")
+        fb_prog = st.progress(0)
+        by_issue = {}
+        for issue_pos, page_num, _ in fallback_items:
+            by_issue.setdefault(issue_pos, []).append(page_num)
+
+        total_fb = len(fallback_items)
+        done_fb = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+            open_docs = {}
+            futures = []
+            try:
+                for issue_pos, p_list in by_issue.items():
+                    iss = issues[issue_pos]
+                    ckpt = {}
+                    if os.path.exists(iss["temp_master_path"]):
+                        try:
+                            with open(iss["temp_master_path"], "r", encoding="utf-8") as f:
+                                ckpt = {str(k): v for k, v in json.load(f).items() if v}
+                        except Exception:
+                            ckpt = {}
+                    doc = fitz.open(iss["pdf_path"])
+                    open_docs[issue_pos] = doc
+                    shared_logs = []
+                    for pg in p_list:
+                        futures.append(
+                            ex.submit(
+                                process_single_page,
+                                pg, doc, "DocAI Only",
+                                iss["temp_master_path"], ckpt, shared_logs,
+                            )
+                        )
+                for _ in concurrent.futures.as_completed(futures):
+                    done_fb += 1
+                    fb_prog.progress(done_fb / total_fb if total_fb else 1.0)
+            finally:
+                with _fitz_lock:
+                    for doc in open_docs.values():
+                        if not doc.is_closed:
+                            doc.close()
+
+    # Authenticate and upload each un-uploaded issue sequentially
+    session = requests.Session()
+    get_csrf_token(session)
+
+    for idx_i, iss in enumerate(issues):
+        if iss.get("uploaded"):
+            continue
+        shared_results = {}
+        if os.path.exists(iss["temp_master_path"]):
+            try:
+                with open(iss["temp_master_path"], "r", encoding="utf-8") as f:
+                    shared_results = {str(k): v for k, v in json.load(f).items() if v}
+            except Exception:
+                shared_results = {}
+
+        if not shared_results:
+            status_box.warning(f"⚠️ Skipping `{iss['wiki_title']}` — 0 pages available in checkpoint.")
+            continue
+
+        # Ensure wip file exists even if deleted/restarted
+        if not os.path.exists(iss["wip_file_path"]):
+            if iss.get("is_new_issue") and iss.get("text_page_skeleton"):
+                with open(iss["wip_file_path"], "w", encoding="utf-8") as f:
+                    f.write(iss["text_page_skeleton"])
+            else:
+                wt, _ = fetch_wikitext(iss["wiki_title"], session=session)
+                wt = normalize_page_templates(wt or "", session)
+                with open(iss["wip_file_path"], "w", encoding="utf-8") as f:
+                    f.write(wt)
+
+        job = {
+            "idx": iss.get("idx", idx_i),
+            "wiki_title": iss["wiki_title"],
+            "base_wiki_title": iss.get("base_wiki_title"),
+            "is_new_issue": iss.get("is_new_issue", False),
+            "base_page_wikitext": iss.get("base_page_wikitext", ""),
+            "wiki_pdf_name": iss["wiki_pdf_name"],
+            "short_name": iss["short_name"],
+            "wip_file_path": iss["wip_file_path"],
+            "temp_master_path": iss["temp_master_path"],
+            "pages_to_process": iss.get("pages_to_process") or list(range(1, iss["page_count"] + 1)),
+            "shared_results": shared_results,
+            "offset_val": iss.get("offset_val", 0),
+            "double_val": iss.get("double_val", 0),
+            "uploaded": False,
+        }
+        merge_and_upload_issue(job, session, log_area, status_box, copyright_mode=copyright_mode)
+        mark_batch_issue_uploaded(run_id, iss["wiki_title"])
+
+    st.success(f"🎉 Batch run `{run_id}` download & upload complete!")
+    st.rerun()
+
+
 # ==============================================================================
 # 2. UI & MAIN LOGIC
 # ==============================================================================
@@ -923,6 +1102,8 @@ if __name__ == '__main__':
             st.session_state["p08_loaded_title"] = base_title.strip()
             st.session_state["p08_editor_ver"] = st.session_state.get("p08_editor_ver", 0) + 1
             st.rerun()
+
+    render_periodical_batch_panel()
 
     if "p08_issues" not in st.session_state:
         st.info("👆 Enter the **Local PDF Folder** and **Base Wiki Title** above, then click **📥 Load Periodical** to populate the issue checklist.")
@@ -1016,18 +1197,95 @@ if __name__ == '__main__':
     status_container = st.container(border=True)
     log_area = st.empty()
 
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns([1.6, 1.8, 1.0])
     with col1:
         start_btn = st.button(
-            f"🚀 Process Selected ({len(selected_items)} Issue(s), {total_selected_pages} Pages)",
+            f"🚀 Live Process ({len(selected_items)} Issue(s), {total_selected_pages} Pages)",
             type="primary",
             width='stretch',
             disabled=(len(selected_items) == 0)
         )
     with col2:
-        stop_info = st.button("🛑 Stop Execution", width='stretch')
+        batch_submit_btn = st.button(
+            f"📦 Submit Gemini Batch API — 50% Off ({total_selected_pages} Pages)",
+            width='stretch',
+            disabled=(len(selected_items) == 0 or ocr_strategy == "DocAI Only"),
+            help="Renders pages into sharded JSONL files (500 pages/shard) and submits to Gemini's async Batch API at 50% cost. Ideal for 500–5,000+ pages."
+        )
+    with col3:
+        stop_info = st.button("🛑 Stop", width='stretch')
         if stop_info:
             st.warning("Execution stopped.")
+            st.stop()
+
+    if batch_submit_btn:
+        prepared_batch_issues = []
+        for item in selected_items:
+            wiki_pdf_name = item["wiki_pdf_name"]
+            short_name = item["short_name"]
+            temp_key = os.path.basename(wiki_pdf_name or short_name)
+            wip_file_path = os.path.join(project_root, f"wip_{temp_key}.txt")
+            temp_master_path = os.path.join(project_root, f"temp_master_{temp_key}.json")
+
+            if item.get("is_new_issue"):
+                base_page_wt = build_new_base_page_wikitext(
+                    item.get("vol"), item.get("iss"), short_name, item.get("struct_info", {}), copyright_mode, base_title
+                )
+                live_wikitext = build_new_text_page_skeleton(
+                    item.get("vol"), item.get("iss"), short_name, item["page_count"],
+                    item.get("struct_info", {}), copyright_mode, base_title, lua_maps=item.get("lua_maps")
+                )
+            else:
+                base_page_wt = ""
+                live_wikitext = item["wikitext"]
+
+            if not os.path.exists(wip_file_path) or item.get("is_new_issue"):
+                with open(wip_file_path, "w", encoding="utf-8") as f:
+                    f.write(live_wikitext)
+
+            prepared_batch_issues.append({
+                "idx": item["idx"],
+                "wiki_title": item["wiki_title"],
+                "base_wiki_title": item.get("base_wiki_title"),
+                "is_new_issue": item.get("is_new_issue", False),
+                "base_page_wikitext": base_page_wt,
+                "text_page_skeleton": live_wikitext if item.get("is_new_issue") else "",
+                "wiki_pdf_name": wiki_pdf_name,
+                "pdf_path": item["pdf_path"],
+                "short_name": short_name,
+                "page_count": item["page_count"],
+                "pages_to_process": list(range(1, item["page_count"] + 1)),
+                "wip_file_path": wip_file_path,
+                "temp_master_path": temp_master_path,
+                "offset_val": item.get("offset_val", 0),
+                "double_val": item.get("double_val", 0),
+                "uploaded": False,
+            })
+
+        b_prog = st.progress(0)
+        b_status = st.empty()
+
+        def _submit_cb(msg, pct):
+            b_status.info(msg)
+            b_prog.progress(min(1.0, max(0.0, pct)))
+
+        try:
+            rec = submit_periodical_batch_run(
+                prepared_issues=prepared_batch_issues,
+                base_title=st.session_state.get("p08_loaded_title", base_title.strip()),
+                copyright_mode=copyright_mode,
+                shard_size=500,
+                progress_callback=_submit_cb,
+            )
+            st.success(
+                f"🎉 Submitted Batch Run `{rec['run_id']}`: **{len(rec['shards'])}** shard(s), "
+                f"**{rec['submitted_pages']}** page(s) submitted ({rec['cached_pages']} already cached). "
+                f"Track progress in the **📦 Async Gemini Batch Jobs** panel above."
+            )
+            time.sleep(1.5)
+            st.rerun()
+        except Exception as e:
+            st.error(f"❌ Batch submission failed: {e}")
             st.stop()
 
     # --- Step 4: Continuous 100-Worker Cross-Issue Pool ---

@@ -392,18 +392,10 @@ def proofread_page(image):
         check_fatal_rate_limit(e)
         return f"Error: {e}"
 
-def proofread_with_formatting(image, book_title=None, chapter_title=None):
-    """
-    Transcription WITH MediaWiki formatting.
-    - Enforces specific Baha'i orthography (curly apostrophes).
-    - Removes page headers/footers/page numbers.
-    - Includes RETRY logic for Copyright/Recitation errors.
-    """
-    client = get_gemini_client(timeout_ms=120_000)
+def build_proofread_formatting_prompt(book_title=None, chapter_title=None):
+    """Builds the exact prompt used for MediaWiki-formatted page transcription (shared by live & Batch API)."""
     running_head_hint = _build_running_head_hint(book_title, chapter_title)
-    
-    # Prompt updated to emphasize "Text Extraction" to potentially bypass recitation triggers
-    prompt = f"""
+    return f"""
     You are an expert transcriber and editor for a MediaWiki archive.
     
     Your task:
@@ -426,6 +418,18 @@ def proofread_with_formatting(image, book_title=None, chapter_title=None):
     6.  Paragraph breaks require an extra return.
     7.  Output ONLY the clean wikitext with no conversational filler.
     """
+
+
+def proofread_with_formatting(image, book_title=None, chapter_title=None):
+    """
+    Transcription WITH MediaWiki formatting.
+    - Enforces specific Baha'i orthography (curly apostrophes).
+    - Removes page headers/footers/page numbers.
+    - Includes RETRY logic for Copyright/Recitation errors.
+    """
+    client = get_gemini_client(timeout_ms=120_000)
+    # Prompt updated to emphasize "Text Extraction" to potentially bypass recitation triggers
+    prompt = build_proofread_formatting_prompt(book_title=book_title, chapter_title=chapter_title)
     
     max_retries = 4
     
