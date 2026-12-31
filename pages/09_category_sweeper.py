@@ -1495,37 +1495,37 @@ with tab_auto:
 with tab_manual:
     st.markdown("**Mode:** Proofread any range from a PDF and upload it to any Bahai.works page (URL or title; existing, header-only, or empty).")
 
-    c1, c2 = st.columns([1.6, 1.0])
-    with c1:
-        manual_title_raw = st.text_input(
-            "Wiki Page Title or Full Bahai.works URL",
-            placeholder="e.g. https://bahai.works/Bahá’í_World/Volume_4/Echoes_from_the_Spheres",
-        )
-    with c2:
-        manual_range = st.text_input(
-            "Page Range (e.g. 425-432, or 'frontmatter' / 'all')",
-            placeholder="e.g. 425-432 or 46-63, 70",
-        )
+    manual_title_raw = st.text_input(
+        "Wiki Page Title or Full Bahai.works URL",
+        placeholder="e.g. https://bahai.works/Bahá’í_World/Volume_4/Echoes_from_the_Spheres",
+    )
 
-    c3, c4, c5 = st.columns([1.8, 1.1, 0.9])
-    with c3:
-        manual_pdf_override = st.text_input(
-            "Local PDF Override (filename or full path — optional if page already has file=)",
-            placeholder="e.g. BW_Volume4.pdf or /path/to/file.pdf",
-        )
-    with c4:
+    c_mode, c_range, c_start = st.columns([1.2, 1.3, 0.9])
+    with c_mode:
         manual_range_mode = st.radio(
-            "Range Type",
+            "1. Range Type",
             ["PDF Pages (1-based)", "Book Pages (via {{page}} anchor)"],
             horizontal=True,
             index=0,
         )
-    with c5:
-        manual_start_book_page = st.text_input(
-            "Starting Book Page # (optional)",
-            placeholder="e.g. 411",
-            help="If using PDF Pages (e.g. 425-432) and the first page is printed page 411, enter 411 so {{page|411|...|page=425}} tags are labeled accurately.",
+    is_pdf_mode = manual_range_mode.startswith("PDF Pages")
+    with c_range:
+        manual_range = st.text_input(
+            "2. PDF Page Range (1-based)" if is_pdf_mode else "2. Book Page Range ({{page|X}})",
+            placeholder="e.g. 425-432" if is_pdf_mode else "e.g. 46-63, 70, 'frontmatter', or 'all'",
         )
+    with c_start:
+        manual_start_book_page = st.text_input(
+            "3. Starting Book Page # (optional)",
+            placeholder="e.g. 411",
+            disabled=not is_pdf_mode,
+            help="When using PDF Pages (e.g. 425-432), enter the printed book page of the first PDF page (e.g. 411) so tags are labeled {{page|411|...|page=425}}.",
+        )
+
+    manual_pdf_override = st.text_input(
+        "Local PDF Override (filename or full path — optional if wiki page already has file=)",
+        placeholder="e.g. BW_Volume4.pdf or /path/to/BW_Volume4.pdf",
+    )
 
     mc1, mc2, mc3 = st.columns([1.3, 1.8, 0.9])
     with mc1:
