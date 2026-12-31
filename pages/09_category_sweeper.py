@@ -909,7 +909,7 @@ def _resolve_manual_target(
     return manual_title, current_text, pdf_filename, local_path, pdf_targets, anchor_pdf_page, scope_end, is_all
 
 
-def _apply_sweeper_batch_run(run_id):
+def _apply_sweeper_batch_run(run_id, rerun_when_done=True):
     """Downloads sweeper batch outputs, runs DocAI fallback on blocked pages, injects wikitext, and uploads."""
     prog = st.progress(0)
     status_box = st.container(border=True)
@@ -997,7 +997,8 @@ def _apply_sweeper_batch_run(run_id):
             break
 
     st.success(f"🎉 Sweeper batch run `{run_id}` complete!")
-    st.rerun()
+    if rerun_when_done:
+        st.rerun()
 
 
 def _poll_sweeper_batch_until_ready(run_id, poll_interval_sec=60):
@@ -1044,13 +1045,92 @@ def _poll_sweeper_batch_until_ready(run_id, poll_interval_sec=60):
             time.sleep(1)
 
 
+def _poll_all_sweeper_batches(poll_interval_sec=60):
+    """Polls all unfinished Sweeper Batch Runs every `poll_interval_sec`s and downloads/uploads each one as it finishes."""
+    st.info("🔁 Auto-polling ALL active Sweeper batches. Reload or close this tab anytime to stop polling without affecting Google Batch jobs.")
+    status_holder = st.empty()
+    countdown_holder = st.empty()
+
+    while True:
+        runs = load_periodical_batch_registry(SWEEPER_BATCH_STATE_PATH)
+        active_runs = []
+        for r in runs:
+            shards = r.get("shards", [])
+            items = r.get("issues", [])
+            all_term = bool(shards) and all(s.get("state") in BATCH_TERMINAL_STATES for s in shards)
+            succ = sum(1 for s in shards if s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"))
+            unup = any(not it.get("uploaded") for it in items)
+            if (not all_term) or (succ > 0 and unup):
+                active_runs.append(r)
+
+        if not active_runs:
+            countdown_holder.empty()
+            st.success("🎉 All active sweeper batches finished and uploaded!")
+            st.rerun()
+            return
+
+        lines = [f"**Last checked at `{time.strftime('%H:%M:%S')}`** — Active batches: **{len(active_runs)}**"]
+        ready_to_apply = []
+
+        for r in active_runs:
+            rid = r["run_id"]
+            try:
+                updated = refresh_periodical_batch_run(rid, state_path=SWEEPER_BATCH_STATE_PATH)
+            except Exception as e:
+                lines.append(f"- `{r.get('display_name', rid)}`: ⚠️ transient poll error ({e})")
+                continue
+
+            shards = updated.get("shards", [])
+            items = updated.get("issues", [])
+            succ = sum(1 for s in shards if s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"))
+            all_term = bool(shards) and all(s.get("state") in BATCH_TERMINAL_STATES for s in shards)
+            unup = any(not it.get("uploaded") for it in items)
+            shard_str = ", ".join(
+                f"S{s.get('shard_index', 0) + 1}: `{s.get('state', '?').replace('JOB_STATE_', '')}`"
+                for s in shards
+            )
+            lines.append(f"- **`{updated.get('display_name', rid)}`** — Shards: **{succ}/{len(shards)}** ({shard_str})")
+            if all_term and succ > 0 and unup:
+                ready_to_apply.append(rid)
+
+        status_holder.markdown("\n".join(lines))
+
+        if ready_to_apply:
+            countdown_holder.empty()
+            for rid in ready_to_apply:
+                _apply_sweeper_batch_run(rid, rerun_when_done=False)
+            continue
+
+        for rem in range(poll_interval_sec, 0, -1):
+            countdown_holder.caption(f"Next check in {rem}s...")
+            time.sleep(1)
+
+
 def render_sweeper_batch_panel(key_prefix="sw"):
     """Renders the full-width persistent Async Gemini Batch Jobs panel for Category Sweeper."""
     runs = load_periodical_batch_registry(SWEEPER_BATCH_STATE_PATH)
     if not runs:
         return
 
+    active_count = sum(
+        1 for r in runs
+        if (not all(s.get("state") in BATCH_TERMINAL_STATES for s in r.get("shards", [])))
+        or (
+            any(s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED") for s in r.get("shards", []))
+            and any(not it.get("uploaded") for it in r.get("issues", []))
+        )
+    )
+
     with st.expander(f"📦 Async Sweeper Batch Jobs ({len(runs)} saved)", expanded=True):
+        if active_count > 0:
+            if st.button(
+                f"🔁 Poll All Active Batches ({active_count})",
+                key=f"{key_prefix}_poll_all_active",
+                type="primary",
+                use_container_width=True,
+                help="Polls every unfinished batch every 60s and downloads, DocAI-rescues, and uploads each one sequentially as soon as it finishes.",
+            ):
+                _poll_all_sweeper_batches(poll_interval_sec=60)
         for run in runs:
             run_id = run["run_id"]
             shards = run.get("shards", [])
