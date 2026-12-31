@@ -912,38 +912,44 @@ def render_periodical_batch_panel():
 
                 bc1, bc2, bc3, bc4, bc5 = st.columns([1.2, 1.3, 2.2, 1.0, 1.0])
                 with bc1:
-                    if st.button("🔄 Refresh", key=f"p08_bref_{run_id}", width='stretch'):
-                        with st.spinner("Polling Gemini Batch API..."):
-                            refresh_periodical_batch_run(run_id)
-                        st.rerun()
+                    refresh_clicked = st.button("🔄 Refresh", key=f"p08_bref_{run_id}", width='stretch')
                 with bc2:
-                    if st.button(
+                    poll_clicked = st.button(
                         "🔁 Poll for Me",
                         key=f"p08_bpoll_{run_id}",
                         disabled=all_terminal,
                         width='stretch',
                         help="Polls every 60 seconds and automatically downloads, runs DocAI rescue, and uploads once all shards finish.",
-                    ):
-                        _poll_batch_until_ready(run_id, poll_interval_sec=60)
+                    )
                 with bc3:
                     can_apply = all_terminal and succ_shards > 0 and uploaded_issues < len(issues)
-                    if st.button(
+                    apply_clicked = st.button(
                         "⬇️ Download, DocAI Rescue & Upload" if all_terminal else "⏳ Waiting for All Shards...",
                         key=f"p08_bapply_{run_id}",
                         type="primary",
                         disabled=not can_apply,
                         width='stretch',
-                    ):
-                        _run_batch_download_and_upload(run_id)
+                    )
                 with bc4:
-                    if st.button("🛑 Cancel", key=f"p08_bcancel_{run_id}", disabled=all_terminal, width='stretch'):
-                        with st.spinner("Cancelling active shards..."):
-                            cancel_periodical_batch_run(run_id)
-                        st.rerun()
+                    cancel_clicked = st.button("🛑 Cancel", key=f"p08_bcancel_{run_id}", disabled=all_terminal, width='stretch')
                 with bc5:
-                    if st.button("🗑️ Remove", key=f"p08_brem_{run_id}", width='stretch'):
-                        remove_periodical_batch_run(run_id)
-                        st.rerun()
+                    remove_clicked = st.button("🗑️ Remove", key=f"p08_brem_{run_id}", width='stretch')
+
+                if refresh_clicked:
+                    with st.spinner("Polling Gemini Batch API..."):
+                        refresh_periodical_batch_run(run_id)
+                    st.rerun()
+                if poll_clicked:
+                    _poll_batch_until_ready(run_id, poll_interval_sec=60)
+                if apply_clicked:
+                    _run_batch_download_and_upload(run_id)
+                if cancel_clicked:
+                    with st.spinner("Cancelling active shards..."):
+                        cancel_periodical_batch_run(run_id)
+                    st.rerun()
+                if remove_clicked:
+                    remove_periodical_batch_run(run_id)
+                    st.rerun()
 
 
 def _poll_batch_until_ready(run_id, poll_interval_sec=60):
