@@ -2517,8 +2517,8 @@ with tab_main:
             sb_status = st.empty()
             temp_master_path = os.path.join(pdf_dir, f"temp_master_{state['master_pdf']}.json")
             prepared_one = [{
-                "wiki_title": selected_book,
-                "book_title": selected_book,
+                "wiki_title": target_book,
+                "book_title": target_book,
                 "pdf_path": local_pdf_path,
                 "page_count": len(selected_pdf_pages),
                 "pages_to_process": selected_pdf_pages,
@@ -2530,7 +2530,7 @@ with tab_main:
             try:
                 rec = submit_periodical_batch_run(
                     prepared_issues=prepared_one,
-                    base_title=selected_book,
+                    base_title=target_book,
                     shard_size=500,
                     state_path=BOOK_BATCH_STATE_PATH,
                     progress_callback=lambda msg, pct: (sb_status.info(msg), sb_prog.progress(min(1.0, max(0.0, pct)))),
