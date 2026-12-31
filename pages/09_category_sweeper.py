@@ -9,14 +9,6 @@ import fitz  # PyMuPDF
 from PIL import Image
 import io
 import concurrent.futures
-import math
-import multiprocessing
-
-# --- Force spawn to prevent gRPC crashes in background processes ---
-try:
-    multiprocessing.set_start_method('spawn', force=True)
-except RuntimeError:
-    pass
 
 # --- Path Setup ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -25,7 +17,7 @@ if project_root not in sys.path:
     sys.path.append(project_root)
 
 # --- Imports ---
-from src.batch_worker import process_pdf_batch
+from src.batch_worker import process_single_page, _fitz_lock
 from src.mediawiki_uploader import upload_to_bahaiworks, API_URL, fetch_wikitext, inject_text_into_page, get_csrf_token, cleanup_page_seams
 
 # --- Configuration ---
@@ -508,6 +500,227 @@ def get_page_image_data(pdf_path, page_num_1_based):
         st.error(f"Error reading PDF {pdf_path}: {e}")
         return None
 
+def render_ocr_telemetry(pages_to_process, page_futures, shared_results, shared_log_list, ui_holders):
+    """Updates the live metric cards, straggler radar, full-height color-coded page grid, and filtered warning log."""
+    total_pages = len(pages_to_process)
+    docai_pages = set()
+    error_pages = set()
+    skipped_cached_pages = set()
+    warning_logs = []
+
+    for msg in list(shared_log_list):
+        if any(w in msg for w in ["⚠️", "❌", "🚨", "🤖"]):
+            warning_logs.append(msg)
+        m = re.search(r'Page\s+(\d+)', msg)
+        if m:
+            p = int(m.group(1))
+            if "Falling back to DocAI" in msg or "DocAI Only Mode" in msg:
+                docai_pages.add(p)
+            if "❌ SKIPPING" in msg or "🚨" in msg:
+                error_pages.add(p)
+            if "⏩ Skipping" in msg:
+                skipped_cached_pages.add(p)
+
+    completed_count = 0
+    running_pages = []
+    unfinished_pages = []
+    badges_html = []
+
+    for p in pages_to_process:
+        f = page_futures[p]
+        val = shared_results.get(str(p))
+
+        if f.done():
+            completed_count += 1
+            if p in error_pages or (val == "" and str(p) in shared_results):
+                bg, fg, border, title = "#ffebee", "#c62828", "#ef9a9a", "Error / Failed"
+            elif p in docai_pages:
+                bg, fg, border, title = "#fff8e1", "#f57f17", "#ffe082", "DocAI Fallback"
+            elif p in skipped_cached_pages:
+                bg, fg, border, title = "#e0f2f1", "#00695c", "#80cbc4", "Resumed from Cache"
+            else:
+                bg, fg, border, title = "#e8f5e9", "#2e7d32", "#a5d6a7", "Gemini Success"
+        elif f.running():
+            running_pages.append(p)
+            unfinished_pages.append(p)
+            bg, fg, border, title = "#e3f2fd", "#1565c0", "#90caf9", "Running Now"
+        else:
+            unfinished_pages.append(p)
+            bg, fg, border, title = "#f5f5f5", "#757575", "#e0e0e0", "Queued"
+
+        badges_html.append(
+            f'<span title="Page {p}: {title}" style="display:inline-block; width:38px; text-align:center; '
+            f'margin:2px; padding:3px 0; border-radius:4px; font-size:11px; font-weight:600; font-family:monospace; '
+            f'background:{bg}; color:{fg}; border:1px solid {border};">{p}</span>'
+        )
+
+    ui_holders["progress"].progress(completed_count / total_pages if total_pages > 0 else 1.0)
+
+    # 1. Metric Cards
+    ui_holders["m_done"].metric("✅ Completed", f"{completed_count} / {total_pages}")
+    ui_holders["m_flight"].metric("⚡ Running Now", len(running_pages))
+    ui_holders["m_docai"].metric("🤖 DocAI Fallbacks", len(docai_pages))
+    ui_holders["m_err"].metric("❌ Errors", len(error_pages))
+
+    # 2. Only show straggler list when <= 15 pages remain at the very end
+    if 0 < len(unfinished_pages) <= 15:
+        straggler_str = ", ".join(str(p) for p in unfinished_pages)
+        ui_holders["stragglers"].info(f"⏳ **Waiting on final {len(unfinished_pages)} page(s):** `{straggler_str}`")
+    else:
+        ui_holders["stragglers"].empty()
+
+    # 3. Full-View Color-Coded Page Heatmap
+    legend = (
+        '<div style="margin-bottom:6px; font-size:12px;">'
+        '<b>Legend:</b> '
+        '<span style="background:#e8f5e9;color:#2e7d32;padding:2px 6px;border-radius:4px;border:1px solid #a5d6a7;">🟩 Gemini</span> '
+        '<span style="background:#e0f2f1;color:#00695c;padding:2px 6px;border-radius:4px;border:1px solid #80cbc4;">🧼 Resumed</span> '
+        '<span style="background:#fff8e1;color:#f57f17;padding:2px 6px;border-radius:4px;border:1px solid #ffe082;">🟨 DocAI Fallback</span> '
+        '<span style="background:#e3f2fd;color:#1565c0;padding:2px 6px;border-radius:4px;border:1px solid #90caf9;">🟦 Running</span> '
+        '<span style="background:#f5f5f5;color:#757575;padding:2px 6px;border-radius:4px;border:1px solid #e0e0e0;">⬜ Queued</span> '
+        '<span style="background:#ffebee;color:#c62828;padding:2px 6px;border-radius:4px;border:1px solid #ef9a9a;">🟥 Error</span>'
+        '</div>'
+    )
+    grid_box = (
+        f'{legend}<div style="line-height:1.4; padding:8px; '
+        f'border:1px solid rgba(128,128,128,0.25); border-radius:6px;">{"".join(badges_html)}</div>'
+    )
+    ui_holders["grid"].markdown(grid_box, unsafe_allow_html=True)
+
+    # 4. Filtered Warnings & Fallbacks Log
+    if warning_logs:
+        ui_holders["warnings"].code("\n".join(warning_logs[-100:]), language="text")
+    else:
+        ui_holders["warnings"].caption("🎉 No warnings, blocks, or DocAI fallbacks triggered so far.")
+
+    return completed_count == total_pages
+
+def run_parallel_proofreading(
+    pages_to_process,
+    local_path,
+    pdf_filename,
+    ocr_strategy,
+    wiki_title,
+    container,
+    max_workers=100,
+    retry_on_rate_limit=False,
+):
+    """
+    Runs high-concurrency per-page proofreading using ThreadPoolExecutor(max_workers=100)
+    and a single shared fitz.Document, matching book_reproofreader's fast OCR engine.
+    Returns (all_extracted_text_dict, checkpoint_path).
+    """
+    safe_pdf_name = os.path.basename(pdf_filename)
+    checkpoint_path = os.path.join(project_root, f"temp_{safe_pdf_name}_checkpoint.json")
+
+    shared_results = {}
+    if os.path.exists(checkpoint_path):
+        try:
+            with open(checkpoint_path, "r", encoding="utf-8") as f:
+                loaded_temp = json.load(f)
+                shared_results = {str(k): v for k, v in loaded_temp.items() if v}
+            if shared_results:
+                container.info(
+                    f"🔄 Resuming from checkpoint: **{len(shared_results)} / {len(pages_to_process)}** pages already saved."
+                )
+        except json.JSONDecodeError:
+            shared_results = {}
+
+    if wiki_title.endswith("/Text"):
+        book_title = wiki_title.rsplit("/", 1)[0]
+        chapter_title = None
+    elif "/" in wiki_title:
+        book_title = wiki_title.split("/", 1)[0]
+        chapter_title = wiki_title.rsplit("/", 1)[1]
+    else:
+        book_title = wiki_title
+        chapter_title = None
+
+    ocr_progress_bar = container.progress(0)
+    m_cols = container.columns(4)
+    straggler_holder = container.empty()
+    grid_holder = container.empty()
+    with container.expander("⚠️ Warnings & DocAI Fallbacks Log", expanded=True):
+        warnings_holder = st.empty()
+
+    ui_holders = {
+        "progress": ocr_progress_bar,
+        "m_done": m_cols[0].empty(),
+        "m_flight": m_cols[1].empty(),
+        "m_docai": m_cols[2].empty(),
+        "m_err": m_cols[3].empty(),
+        "stragglers": straggler_holder,
+        "grid": grid_holder,
+        "warnings": warnings_holder,
+    }
+
+    attempts = 2 if retry_on_rate_limit else 1
+    for attempt in range(attempts):
+        fatal_error = False
+        fatal_error_msg = ""
+        shared_log_list = []
+
+        pdf_doc = fitz.open(local_path)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+        page_futures = {
+            page_num: executor.submit(
+                process_single_page,
+                page_num,
+                pdf_doc,
+                ocr_strategy,
+                checkpoint_path,
+                shared_results,
+                shared_log_list,
+                book_title=book_title,
+                chapter_title=chapter_title,
+            )
+            for page_num in pages_to_process
+        }
+
+        while True:
+            all_done = render_ocr_telemetry(
+                pages_to_process, page_futures, shared_results, shared_log_list, ui_holders
+            )
+            for log_msg in list(shared_log_list):
+                if "FATAL_RATE_LIMIT" in log_msg:
+                    fatal_error = True
+                    fatal_error_msg = log_msg
+                    break
+            if fatal_error or all_done:
+                break
+            time.sleep(1)
+
+        executor.shutdown(wait=False, cancel_futures=True)
+        with _fitz_lock:
+            if not pdf_doc.is_closed:
+                pdf_doc.close()
+
+        if fatal_error:
+            if retry_on_rate_limit and attempt == 0:
+                container.warning(
+                    f"⚠️ Fatal API/Network error detected: `{fatal_error_msg}`. Sleeping for 15 minutes before retrying once..."
+                )
+                retry_countdown = container.empty()
+                for remaining in range(900, 0, -1):
+                    mins, secs = divmod(remaining, 60)
+                    retry_countdown.code(f"Retrying OCR in: {mins:02d}:{secs:02d}")
+                    time.sleep(1)
+                retry_countdown.empty()
+                container.info("🔄 Retrying OCR page processing...")
+            else:
+                container.error(f"❌ FATAL: `{fatal_error_msg}`. Halting execution (checkpoint preserved).")
+                st.stop()
+        else:
+            break
+
+    all_extracted_text = {
+        int(k): v
+        for k, v in shared_results.items()
+        if isinstance(v, str)
+    }
+    return all_extracted_text, checkpoint_path
+
+
 # ==============================================================================
 # 2. STATE MANAGEMENT
 # ==============================================================================
@@ -693,77 +906,22 @@ with tab_auto:
                 save_state(i + 1, 1, wiki_title)
                 continue
 
-            # --- PARALLEL BATCH PROCESSING ---
-            num_batches = 5
-            batch_size = math.ceil(len(pages_to_process) / num_batches)
-            batches = [pages_to_process[j:j + batch_size] for j in range(0, len(pages_to_process), batch_size)]
-
-            log_area.write(f"🚀 Starting parallel processing: {len(pages_to_process)} pages across {len(batches)} batches.")
-
-            batch_placeholders = {}
-            for b_idx in range(len(batches)):
-                start_pg = batches[b_idx][0]
-                end_pg = batches[b_idx][-1]
-                page_label = f"pg {start_pg}" if start_pg == end_pg else f"pgs {start_pg}-{end_pg}"
-                with st.expander(f"Batch {b_idx+1} Status ({page_label})", expanded=True):
-                    batch_placeholders[b_idx] = st.empty()
-
-            from multiprocessing import Manager
-            os.environ["PYTHONPATH"] = project_root
-            
-            with Manager() as manager:
-                shared_logs = manager.dict()
-                for b_idx in range(len(batches)):
-                    shared_logs[b_idx] = manager.list()
-
-                with st.spinner(f"Processing {pdf_filename} in parallel batches..."):
-                    executor = concurrent.futures.ProcessPoolExecutor(max_workers=num_batches)
-                    futures = []
-                    for batch_id, batch_pages in enumerate(batches):
-                        future = executor.submit(
-                            process_pdf_batch,
-                            batch_id,
-                            batch_pages,
-                            local_path,
-                            ocr_strategy,
-                            pdf_filename,
-                            project_root,
-                            shared_logs[batch_id]
-                        )
-                        futures.append(future)
-
-                    # Polling
-                    while True:
-                        all_done = True
-                        for batch_id, future in enumerate(futures):
-                            current_logs = list(shared_logs[batch_id])
-                            if current_logs:
-                                batch_placeholders[batch_id].text("\n".join(current_logs[-15:]))
-                            if not future.done():
-                                all_done = False
-                        if all_done:
-                            break
-                        time.sleep(1)
-
-                executor.shutdown(wait=False, cancel_futures=True)
-                import os as os_mod, signal
-                if hasattr(executor, '_processes') and executor._processes is not None:
-                    for pid in executor._processes.keys():
-                        try:
-                            os_mod.kill(pid, signal.SIGKILL)
-                        except OSError:
-                            pass
+            # --- PARALLEL PER-PAGE PROCESSING (ThreadPoolExecutor, matching book_reproofreader) ---
+            log_area.write(f"🚀 Starting parallel proofreading: {len(pages_to_process)} pages (up to 100 concurrent workers)...")
+            ocr_telemetry_box = st.container(border=True)
+            all_extracted_text, checkpoint_path = run_parallel_proofreading(
+                pages_to_process=pages_to_process,
+                local_path=local_path,
+                pdf_filename=pdf_filename,
+                ocr_strategy=ocr_strategy,
+                wiki_title=wiki_title,
+                container=ocr_telemetry_box,
+                max_workers=100,
+                retry_on_rate_limit=True,
+            )
 
             # --- SEQUENTIAL MERGE ---
-            log_area.text(f"🔄 Merging parallel batches and injecting wikitext for {pdf_filename}...")
-            all_extracted_text = {}
-            for batch_id in range(len(batches)):
-                batch_file_path = os.path.join(project_root, f"temp_{pdf_filename}_batch_{batch_id}.json")
-                if os.path.exists(batch_file_path):
-                    with open(batch_file_path, "r", encoding="utf-8") as f:
-                        batch_data = json.load(f)
-                        for p_num_str, text in batch_data.items():
-                            all_extracted_text[int(p_num_str)] = text
+            log_area.text(f"🔄 Merging proofread pages and injecting wikitext for {pdf_filename}...")
 
             for page_num in pages_to_process:
                 if stop_btn:
@@ -817,10 +975,8 @@ with tab_auto:
                     if os.path.exists(wip_file_path):
                         os.remove(wip_file_path)
                     
-                    for batch_id in range(len(batches)):
-                        b_path = os.path.join(project_root, f"temp_{pdf_filename}_batch_{batch_id}.json")
-                        if os.path.exists(b_path):
-                            os.remove(b_path)
+                    if os.path.exists(checkpoint_path):
+                        os.remove(checkpoint_path)
 
             if stop_btn:
                 break 
@@ -932,80 +1088,22 @@ with tab_manual:
 
         progress_bar = st.progress(0)
         
-        # --- PARALLEL BATCH PROCESSING ---
-        num_batches = 5
-        batch_size = math.ceil(len(pdf_targets) / num_batches)
-        batches = [pdf_targets[j:j + batch_size] for j in range(0, len(pdf_targets), batch_size)]
-
-        st.write(f"🚀 Starting parallel processing: {len(pdf_targets)} pages across {len(batches)} batches.")
-
-        batch_placeholders = {}
-        for i in range(len(batches)):
-            start_pg = batches[i][0]
-            end_pg = batches[i][-1]
-            page_label = f"pg {start_pg}" if start_pg == end_pg else f"pgs {start_pg}-{end_pg}"
-            with st.expander(f"Batch {i+1} Status ({page_label})", expanded=True):
-                batch_placeholders[i] = st.empty()
-
-        from multiprocessing import Manager
-        os.environ["PYTHONPATH"] = project_root
-        
-        with Manager() as manager:
-            shared_logs = manager.dict()
-            for i in range(len(batches)):
-                shared_logs[i] = manager.list()
-
-            with st.spinner(f"Processing manual range in parallel batches..."):
-                executor = concurrent.futures.ProcessPoolExecutor(max_workers=num_batches)
-                futures = []
-                for batch_id, batch_pages in enumerate(batches):
-                    future = executor.submit(
-                        process_pdf_batch,
-                        batch_id,
-                        batch_pages,
-                        local_path,
-                        ocr_strategy,
-                        pdf_filename,
-                        project_root,
-                        shared_logs[batch_id]
-                    )
-                    futures.append(future)
-
-                # Polling
-                while True:
-                    if manual_stop_btn: 
-                        st.warning("Stopping parallel jobs...")
-                        break
-                    all_done = True
-                    for batch_id, future in enumerate(futures):
-                        current_logs = list(shared_logs[batch_id])
-                        if current_logs:
-                            batch_placeholders[batch_id].text("\n".join(current_logs[-15:]))
-                        if not future.done():
-                            all_done = False
-                    if all_done:
-                        break
-                    time.sleep(1)
-
-            executor.shutdown(wait=False, cancel_futures=True)
-            import os as os_mod, signal
-            if hasattr(executor, '_processes') and executor._processes is not None:
-                for pid in executor._processes.keys():
-                    try:
-                        os_mod.kill(pid, signal.SIGKILL)
-                    except OSError:
-                        pass
+        # --- PARALLEL PER-PAGE PROCESSING (ThreadPoolExecutor, matching book_reproofreader) ---
+        st.write(f"🚀 Starting parallel proofreading: {len(pdf_targets)} pages (up to 100 concurrent workers)...")
+        manual_ocr_box = st.container(border=True)
+        all_extracted_text, checkpoint_path = run_parallel_proofreading(
+            pages_to_process=pdf_targets,
+            local_path=local_path,
+            pdf_filename=pdf_filename,
+            ocr_strategy=ocr_strategy,
+            wiki_title=manual_title,
+            container=manual_ocr_box,
+            max_workers=100,
+            retry_on_rate_limit=False,
+        )
 
         # --- SEQUENTIAL MERGE ---
-        st.write("🔄 Merging parallel batches and injecting wikitext...")
-        all_extracted_text = {}
-        for batch_id in range(len(batches)):
-            batch_file_path = os.path.join(project_root, f"temp_{pdf_filename}_batch_{batch_id}.json")
-            if os.path.exists(batch_file_path):
-                with open(batch_file_path, "r", encoding="utf-8") as f:
-                    batch_data = json.load(f)
-                    for p_num_str, text in batch_data.items():
-                        all_extracted_text[int(p_num_str)] = text
+        st.write("🔄 Merging proofread pages and injecting wikitext...")
 
         for idx, pdf_page in enumerate(pdf_targets):
             correct_label = calculate_page_label(pdf_page, anchor_pdf_page)
@@ -1046,13 +1144,9 @@ with tab_manual:
         
         if res.get('edit', {}).get('result') == 'Success':
             log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;✅ Uploaded successfully.", color="green")
+            if os.path.exists(checkpoint_path):
+                os.remove(checkpoint_path)
         else:
             log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;❌ Upload Failed: {res}", color="red")
-
-        # Clean temp batch files
-        for batch_id in range(len(batches)):
-            b_path = os.path.join(project_root, f"temp_{pdf_filename}_batch_{batch_id}.json")
-            if os.path.exists(b_path):
-                os.remove(b_path)
                 
         st.success("Manual Range Complete!")
