@@ -10,6 +10,7 @@ import concurrent.futures
 import threading
 import math
 import unicodedata
+from pathlib import Path
 from urllib.parse import unquote
 
 # --- Path Setup ---
@@ -20,6 +21,17 @@ if project_root not in sys.path:
 
 # --- Imports ---
 from src.batch_worker import process_pdf_batch, process_single_page, _fitz_lock
+from src.periodical_batch import (
+    TERMINAL_STATES as BATCH_TERMINAL_STATES,
+    cancel_periodical_batch_run,
+    ingest_periodical_batch_results,
+    load_periodical_batch_registry,
+    mark_batch_issue_uploaded,
+    refresh_periodical_batch_run,
+    remove_periodical_batch_run,
+    run_docai_fallback_for_items,
+    submit_periodical_batch_run,
+)
 from src.mediawiki_uploader import (
     upload_to_bahaiworks, 
     API_URL, 
@@ -730,6 +742,207 @@ def upload_subpages_parallel(subpages_to_upload, pdf_dir, safe_title, state, ses
         log_container.warning(msg)
 
     return spam_blocked, hard_failures
+
+
+BOOK_BATCH_STATE_PATH = Path(project_root) / "book_batch_jobs.json"
+
+
+def _build_page_to_chapter_map(route_map, subpages):
+    """Maps str(pdf_page_num) -> chapter short title for Gemini running-head stripping."""
+    mapping = {}
+    for ch in subpages:
+        ch_short = ch.split('/')[-1]
+        for p in route_map.get(ch, {}).get("pdf_pages", []):
+            p_num = str(p["pdf_num"])
+            if p_num not in mapping:
+                mapping[p_num] = ch_short
+    return mapping
+
+
+def _apply_book_batch_run(run_id):
+    """Downloads batch outputs, runs DocAI fallback on blocked pages, and writes each book's master_*.json."""
+    prog = st.progress(0)
+    status_box = st.container(border=True)
+    log_area = st.empty()
+
+    def _cb(msg, pct):
+        log_area.info(msg)
+        prog.progress(min(1.0, max(0.0, pct)))
+
+    updated_run, ingested_cnt, fallback_items = ingest_periodical_batch_results(
+        run_id, state_path=BOOK_BATCH_STATE_PATH, progress_callback=_cb
+    )
+    books = updated_run.get("issues", [])
+
+    if fallback_items:
+        status_box.warning(f"🤖 Running DocAI fallback for **{len(fallback_items)}** blocked/missing page(s)...")
+        fb_prog = st.progress(0)
+        run_docai_fallback_for_items(
+            books,
+            fallback_items,
+            max_workers=10,
+            progress_callback=lambda done, total: fb_prog.progress(done / total if total else 1.0),
+        )
+
+    saved_books = 0
+    for bk in books:
+        if bk.get("uploaded"):
+            continue
+        temp_path = bk["temp_master_path"]
+        master_path = bk["master_json_path"]
+        if not os.path.exists(temp_path):
+            status_box.warning(f"⚠️ No checkpoint found for `{bk['wiki_title']}` — skipping.")
+            continue
+        try:
+            with open(temp_path, "r", encoding="utf-8") as f:
+                new_data = {str(k): v for k, v in json.load(f).items() if isinstance(v, str) and v.strip()}
+        except Exception as e:
+            status_box.error(f"❌ Could not read checkpoint for `{bk['wiki_title']}`: {e}")
+            continue
+
+        if not new_data:
+            status_box.warning(f"⚠️ 0 non-empty pages for `{bk['wiki_title']}` — skipping.")
+            continue
+
+        merged = {}
+        if os.path.exists(master_path):
+            try:
+                with open(master_path, "r", encoding="utf-8") as f:
+                    merged = json.load(f)
+            except Exception:
+                merged = {}
+        merged.update(new_data)
+        with open(master_path, "w", encoding="utf-8") as f:
+            json.dump(merged, f, indent=4)
+
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+
+        mark_batch_issue_uploaded(run_id, bk["wiki_title"], state_path=BOOK_BATCH_STATE_PATH)
+        status_box.success(f"✅ Saved Master JSON for `{bk['wiki_title']}` ({len(new_data)} pages) → `{os.path.basename(master_path)}`")
+        saved_books += 1
+
+    st.success(f"🎉 Saved Master JSON for **{saved_books}** book(s)! You can now run Steps 3–4 (or Production Loop).")
+    st.rerun()
+
+
+def _poll_book_batch_until_ready(run_id, poll_interval_sec=60):
+    """Polls a Book Batch Run every `poll_interval_sec`s and saves Master JSONs once all shards finish."""
+    st.info("🔁 Auto-polling Gemini Batch API. Reload or close this tab anytime to stop polling without affecting Google Batch jobs.")
+    status_holder = st.empty()
+    countdown_holder = st.empty()
+
+    while True:
+        try:
+            updated_run = refresh_periodical_batch_run(run_id, state_path=BOOK_BATCH_STATE_PATH)
+        except Exception as e:
+            status_holder.warning(f"⚠️ Transient poll error ({e}). Will retry on next tick...")
+            for rem in range(poll_interval_sec, 0, -1):
+                countdown_holder.caption(f"Next check in {rem}s...")
+                time.sleep(1)
+            continue
+
+        shards = updated_run.get("shards", [])
+        succ_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"))
+        failed_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"))
+        all_terminal = bool(shards) and all(s.get("state") in BATCH_TERMINAL_STATES for s in shards)
+
+        shard_summary = ", ".join(
+            f"S{s.get('shard_index', 0) + 1}: `{s.get('state', '?').replace('JOB_STATE_', '')}` ({s.get('page_count', 0)}p)"
+            for s in shards
+        )
+        status_holder.markdown(
+            f"**Last checked at `{time.strftime('%H:%M:%S')}`** — Shards: **{succ_shards}/{len(shards)}** succeeded"
+            + (f" ({failed_shards} failed/cancelled)" if failed_shards else "")
+            + f"  \n{shard_summary}"
+        )
+
+        if all_terminal:
+            countdown_holder.empty()
+            if succ_shards > 0:
+                _apply_book_batch_run(run_id)
+            else:
+                st.error("❌ All shards ended without succeeding. Nothing to download.")
+            return
+
+        for rem in range(poll_interval_sec, 0, -1):
+            countdown_holder.caption(f"Next check in {rem}s...")
+            time.sleep(1)
+
+
+def render_book_batch_panel(key_prefix="bk"):
+    """Renders the full-width persistent Async Gemini Batch Jobs panel for Book Re-Proofreader."""
+    runs = load_periodical_batch_registry(BOOK_BATCH_STATE_PATH)
+    if not runs:
+        return
+
+    with st.expander(f"📦 Async Book Batch Jobs ({len(runs)} saved)", expanded=True):
+        for run in runs:
+            run_id = run["run_id"]
+            shards = run.get("shards", [])
+            books = run.get("issues", [])
+            succ_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"))
+            failed_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"))
+            all_terminal = bool(shards) and all(s.get("state") in BATCH_TERMINAL_STATES for s in shards)
+            saved_books = sum(1 for b in books if b.get("uploaded"))
+
+            with st.container(border=True):
+                st.markdown(
+                    f"**`{run.get('display_name', run_id)}`** — "
+                    f"**{len(books)}** book(s) (**{run.get('submitted_pages', 0)}** submitted / **{run.get('total_pages', 0)}** total pages) | "
+                    f"Shards: **{succ_shards}/{len(shards)}** succeeded"
+                    + (f" ({failed_shards} failed/cancelled)" if failed_shards else "")
+                    + f" | Master JSONs Saved: **{saved_books}/{len(books)}**"
+                )
+                shard_summary = ", ".join(
+                    f"S{s.get('shard_index', 0) + 1}: `{s.get('state', '?').replace('JOB_STATE_', '')}` ({s.get('page_count', 0)}p)"
+                    for s in shards
+                )
+                st.caption(f"Created: {run.get('created_at', '')[:19]} UTC | {shard_summary}")
+
+                bc1, bc2, bc3, bc4, bc5 = st.columns([1.2, 1.3, 2.3, 1.0, 1.0])
+                with bc1:
+                    refresh_clicked = st.button("🔄 Refresh", key=f"{key_prefix}_bref_{run_id}", width='stretch')
+                with bc2:
+                    poll_clicked = st.button(
+                        "🔁 Poll for Me",
+                        key=f"{key_prefix}_bpoll_{run_id}",
+                        disabled=all_terminal,
+                        width='stretch',
+                        help="Polls every 60s and automatically downloads, runs DocAI rescue, and saves Master JSONs when done.",
+                    )
+                with bc3:
+                    can_apply = all_terminal and succ_shards > 0 and saved_books < len(books)
+                    apply_clicked = st.button(
+                        "⬇️ Download, DocAI Rescue & Save Master JSON" if all_terminal else "⏳ Waiting for All Shards...",
+                        key=f"{key_prefix}_bapply_{run_id}",
+                        type="primary",
+                        disabled=not can_apply,
+                        width='stretch',
+                    )
+                with bc4:
+                    cancel_clicked = st.button("🛑 Cancel", key=f"{key_prefix}_bcancel_{run_id}", disabled=all_terminal, width='stretch')
+                with bc5:
+                    remove_clicked = st.button("🗑️ Remove", key=f"{key_prefix}_brem_{run_id}", width='stretch')
+
+                if refresh_clicked:
+                    with st.spinner("Polling Gemini Batch API..."):
+                        refresh_periodical_batch_run(run_id, state_path=BOOK_BATCH_STATE_PATH)
+                    st.rerun()
+                if poll_clicked:
+                    _poll_book_batch_until_ready(run_id, poll_interval_sec=60)
+                if apply_clicked:
+                    _apply_book_batch_run(run_id)
+                if cancel_clicked:
+                    with st.spinner("Cancelling active shards..."):
+                        cancel_periodical_batch_run(run_id, state_path=BOOK_BATCH_STATE_PATH)
+                    st.rerun()
+                if remove_clicked:
+                    remove_periodical_batch_run(run_id, state_path=BOOK_BATCH_STATE_PATH)
+                    st.rerun()
+
 
 # ==============================================================================
 # 3. UI & MAIN LOGIC
@@ -1504,15 +1717,92 @@ with tab_main:
             
         st.info(f"Found {len(target_pending_books)} book(s) to process starting from `{starting_book}`. The script will process Steps 1-3, auto-upload if no splits are needed, and sleep for 5 minutes between books.")
         
-        col_start, col_stop = st.columns([1, 1])
+        col_start, col_batch_n, col_batch_btn, col_stop = st.columns([1.4, 0.8, 1.8, 1.0])
         with col_start:
             if st.button("▶️ Start Automation Loop", type="primary", width='stretch'):
                 st.session_state["auto_running"] = True
+        with col_batch_n:
+            prod_batch_n = st.number_input("Batch Books", min_value=1, max_value=100, value=min(10, len(target_pending_books)), step=1, label_visibility="collapsed")
+        with col_batch_btn:
+            prod_batch_submit = st.button(
+                f"📦 Submit Next {int(prod_batch_n)} Book(s) to Gemini Batch API (50% Off)",
+                disabled=(ocr_strategy == "DocAI Only"),
+                width='stretch',
+                help="Maps up to N pending books, renders all uncached pages into 500-page JSONL shards, and submits to Gemini Batch API at 50% cost.",
+            )
         with col_stop:
             if st.button("🛑 Stop Execution", width='stretch'):
                 st.session_state["auto_running"] = False
                 st.warning("Automation stopped.")
                 st.stop()
+
+        if prod_batch_submit:
+            batch_targets = target_pending_books[:int(prod_batch_n)]
+            prep_status = st.empty()
+            prep_prog = st.progress(0)
+            prepared_books = []
+
+            for b_i, target_book in enumerate(batch_targets):
+                prep_status.info(f"🗺️ Preparing book {b_i + 1}/{len(batch_targets)}: `{target_book}`...")
+                prep_prog.progress((b_i + 1) / len(batch_targets))
+                safe_title = target_book.replace("/", "_")
+                b_state = load_book_state(safe_title)
+                if not b_state.get("subpages") or not b_state.get("route_map") or not b_state.get("master_pdf"):
+                    subpages = get_all_subpages(target_book, session)
+                    r_map, m_pdf, wt_cache, ord_sp, _ = build_sequential_route_map(subpages, session, input_folder)
+                    if not r_map or not m_pdf:
+                        queue_data[target_book]["status"] = "ERROR: No Map"
+                        save_queue(queue_data)
+                        continue
+                    b_state["subpages"] = ord_sp
+                    b_state["route_map"] = r_map
+                    b_state["master_pdf"] = m_pdf
+                    b_state["wikitext_cache"] = wt_cache
+                    save_book_state(safe_title, b_state)
+                else:
+                    ord_sp = b_state["subpages"]
+                    r_map = b_state["route_map"]
+                    m_pdf = b_state["master_pdf"]
+
+                l_pdf_path, _ = resolve_pdf_candidates(b_state, input_folder)
+                if not l_pdf_path:
+                    continue
+                p_dir = os.path.dirname(l_pdf_path)
+                m_json_path = os.path.join(p_dir, f"master_{m_pdf}.json")
+                all_pgs = sorted({p["pdf_num"] for ch in ord_sp for p in r_map.get(ch, {}).get("pdf_pages", [])})
+                if not all_pgs or inspect_master_json(m_json_path, all_pgs)["is_ready"]:
+                    continue
+
+                prepared_books.append({
+                    "wiki_title": target_book,
+                    "book_title": target_book,
+                    "pdf_path": l_pdf_path,
+                    "page_count": len(all_pgs),
+                    "pages_to_process": all_pgs,
+                    "page_to_chapter": _build_page_to_chapter_map(r_map, ord_sp),
+                    "temp_master_path": os.path.join(p_dir, f"temp_master_{m_pdf}.json"),
+                    "master_json_path": m_json_path,
+                    "uploaded": False,
+                })
+
+            if not prepared_books:
+                st.warning("No uncached books ready to submit (all checked books either already have Master JSONs or are missing local PDFs).")
+            else:
+                try:
+                    rec = submit_periodical_batch_run(
+                        prepared_issues=prepared_books,
+                        base_title=f"Books_{len(prepared_books)}_{starting_book[:25]}",
+                        shard_size=500,
+                        state_path=BOOK_BATCH_STATE_PATH,
+                        progress_callback=lambda msg, pct: (prep_status.info(msg), prep_prog.progress(min(1.0, max(0.0, pct)))),
+                    )
+                    st.success(f"🎉 Submitted Batch Run `{rec['run_id']}`: **{len(rec['shards'])}** shard(s), **{rec['submitted_pages']}** page(s) across **{len(prepared_books)}** book(s)!")
+                    time.sleep(1.5)
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"❌ Batch submission failed: {e}")
+
+        render_book_batch_panel(key_prefix="prod")
                 
         if st.session_state.get("auto_running", False):
             overall_progress = st.progress(0)
@@ -2172,14 +2462,21 @@ with tab_main:
             )
         with st.expander("Re-generate Master JSON"):
             st.warning("Only do this if you need to re-OCR the selected chapters. This will overwrite the existing file.")
-            col_gen, col_stop = st.columns([1, 1])
+            col_gen, col_batch, col_stop = st.columns([1.4, 1.6, 0.8])
             with col_gen:
                 regenerate_master = st.button(
-                    f"🔄 Re-generate Master JSON ({len(selected_subpages)} Ch, {len(selected_pdf_pages)} Pages)",
+                    f"🔄 Live Re-OCR ({len(selected_subpages)} Ch, {len(selected_pdf_pages)} Pages)",
+                    width='stretch'
+                )
+            with col_batch:
+                batch_submit_single = st.button(
+                    f"📦 Submit Gemini Batch API — 50% Off ({len(selected_pdf_pages)} Pages)",
+                    key="batch_regen_single",
+                    disabled=(ocr_strategy == "DocAI Only" or not selected_pdf_pages),
                     width='stretch'
                 )
             with col_stop:
-                if st.button("🛑 Stop Generation", key="stop_regen", width='stretch'):
+                if st.button("🛑 Stop", key="stop_regen", width='stretch'):
                     st.warning("Execution stopped.")
                     st.stop()
     else:
@@ -2193,17 +2490,58 @@ with tab_main:
                 f"Master JSON not found for `{state['master_pdf']}`. "
                 f"This step will OCR **{len(selected_pdf_pages)}** mapped PDF page(s) across **{len(selected_subpages)}** selected chapter(s)."
             )
-        col_gen, col_stop = st.columns([1, 1])
+        col_gen, col_batch, col_stop = st.columns([1.4, 1.6, 0.8])
         with col_gen:
             regenerate_master = st.button(
-                f"🚀 Generate Master JSON ({len(selected_subpages)} Ch, {len(selected_pdf_pages)} Pages)",
+                f"🚀 Live Generate Master JSON ({len(selected_subpages)} Ch, {len(selected_pdf_pages)} Pages)",
                 type="primary",
                 width='stretch'
             )
+        with col_batch:
+            batch_submit_single = st.button(
+                f"📦 Submit Gemini Batch API — 50% Off ({len(selected_pdf_pages)} Pages)",
+                key="batch_gen_single",
+                disabled=(ocr_strategy == "DocAI Only" or not selected_pdf_pages),
+                width='stretch'
+            )
         with col_stop:
-            if st.button("🛑 Stop Generation", key="stop_gen", width='stretch'):
+            if st.button("🛑 Stop", key="stop_gen", width='stretch'):
                 st.warning("Execution stopped.")
                 st.stop()
+
+    if master_json_path and locals().get("batch_submit_single", False):
+        if not selected_pdf_pages:
+            st.warning("No PDF pages found in the selected chapters to submit.")
+        else:
+            sb_prog = st.progress(0)
+            sb_status = st.empty()
+            temp_master_path = os.path.join(pdf_dir, f"temp_master_{state['master_pdf']}.json")
+            prepared_one = [{
+                "wiki_title": selected_book,
+                "book_title": selected_book,
+                "pdf_path": local_pdf_path,
+                "page_count": len(selected_pdf_pages),
+                "pages_to_process": selected_pdf_pages,
+                "page_to_chapter": _build_page_to_chapter_map(state["route_map"], selected_subpages),
+                "temp_master_path": temp_master_path,
+                "master_json_path": master_json_path,
+                "uploaded": False,
+            }]
+            try:
+                rec = submit_periodical_batch_run(
+                    prepared_issues=prepared_one,
+                    base_title=selected_book,
+                    shard_size=500,
+                    state_path=BOOK_BATCH_STATE_PATH,
+                    progress_callback=lambda msg, pct: (sb_status.info(msg), sb_prog.progress(min(1.0, max(0.0, pct)))),
+                )
+                st.success(f"🎉 Submitted Batch Run `{rec['run_id']}`: **{len(rec['shards'])}** shard(s), **{rec['submitted_pages']}** page(s)! Track it below.")
+                time.sleep(1.5)
+                st.rerun()
+            except Exception as e:
+                st.error(f"❌ Batch submission failed: {e}")
+
+    render_book_batch_panel(key_prefix="single")
 
     if master_json_path and locals().get('regenerate_master', False):
         pages_to_process = selected_pdf_pages

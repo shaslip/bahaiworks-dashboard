@@ -1,4 +1,5 @@
 import base64
+import concurrent.futures
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import fitz  # PyMuPDF
 from PIL import Image
 from google.genai import types
 
+from src.batch_worker import _fitz_lock, process_single_page
 from src.config import BASE_DIR
 from src.gemini_processor import (
     MODEL_NAME,
@@ -193,8 +195,8 @@ def submit_periodical_batch_run(
         )
 
     client = get_gemini_client(timeout_ms=300_000)
-    book_title = base_title.split("/")[0].replace("_", " ").strip()
-    prompt_text = build_proofread_formatting_prompt(book_title=book_title)
+    default_book_title = base_title.split("/")[0].replace("_", " ").strip()
+    prompt_cache: dict[tuple[str | None, str | None], str] = {}
     shards: list[dict[str, Any]] = []
 
     shard_idx = 0
@@ -216,8 +218,18 @@ def submit_periodical_batch_run(
                 open_doc = fitz.open(issue["pdf_path"])
                 open_doc_pos = issue_pos
 
+            issue_book = issue.get("book_title") or default_book_title
+            page_to_ch = issue.get("page_to_chapter") or {}
+            ch_title = page_to_ch.get(str(page_num)) or page_to_ch.get(page_num) or issue.get("chapter_title")
+            p_key = (issue_book, ch_title)
+            if p_key not in prompt_cache:
+                prompt_cache[p_key] = build_proofread_formatting_prompt(
+                    book_title=issue_book,
+                    chapter_title=ch_title,
+                )
+
             jpeg_b64 = _render_pdf_page_jpeg_b64(open_doc, page_num, jpeg_quality=jpeg_quality)
-            line = _build_batch_request_line(f"{issue_pos}||{page_num}", prompt_text, jpeg_b64) + "\n"
+            line = _build_batch_request_line(f"{issue_pos}||{page_num}", prompt_cache[p_key], jpeg_b64) + "\n"
             line_bytes = len(line.encode("utf-8"))
 
             if shard_count > 0 and (shard_count >= shard_size or (shard_bytes + line_bytes) > max_shard_bytes):
@@ -490,3 +502,58 @@ def ingest_periodical_batch_results(
             1.0,
         )
     return target_run, ingested_count, fallback_items
+
+
+def run_docai_fallback_for_items(
+    issues: list[dict[str, Any]],
+    fallback_items: list[tuple[int, int, str]],
+    max_workers: int = 10,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> int:
+    """Runs DocAI-only fallback concurrently for pages blocked or missing from Gemini Batch output."""
+    if not fallback_items:
+        return 0
+
+    by_issue: dict[int, list[int]] = {}
+    for issue_pos, page_num, _ in fallback_items:
+        by_issue.setdefault(issue_pos, []).append(page_num)
+
+    total_fb = len(fallback_items)
+    done_fb = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        open_docs: dict[int, fitz.Document] = {}
+        futures = []
+        try:
+            for issue_pos, p_list in by_issue.items():
+                iss = issues[issue_pos]
+                ckpt = _load_existing_checkpoint(iss["temp_master_path"])
+                doc = fitz.open(iss["pdf_path"])
+                open_docs[issue_pos] = doc
+                shared_logs: list[str] = []
+                page_to_ch = iss.get("page_to_chapter") or {}
+                b_title = iss.get("book_title")
+                for pg in p_list:
+                    ch_title = page_to_ch.get(str(pg)) or page_to_ch.get(pg) or iss.get("chapter_title")
+                    futures.append(
+                        ex.submit(
+                            process_single_page,
+                            pg,
+                            doc,
+                            "DocAI Only",
+                            iss["temp_master_path"],
+                            ckpt,
+                            shared_logs,
+                            book_title=b_title,
+                            chapter_title=ch_title,
+                        )
+                    )
+            for _ in concurrent.futures.as_completed(futures):
+                done_fb += 1
+                if progress_callback:
+                    progress_callback(done_fb, total_fb)
+        finally:
+            with _fitz_lock:
+                for doc in open_docs.values():
+                    if not doc.is_closed:
+                        doc.close()
+    return done_fb

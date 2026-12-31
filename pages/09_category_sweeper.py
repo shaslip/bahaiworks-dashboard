@@ -9,6 +9,7 @@ import fitz  # PyMuPDF
 from PIL import Image
 import io
 import concurrent.futures
+from pathlib import Path
 
 # --- Path Setup ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -18,6 +19,17 @@ if project_root not in sys.path:
 
 # --- Imports ---
 from src.batch_worker import process_single_page, _fitz_lock
+from src.periodical_batch import (
+    TERMINAL_STATES as BATCH_TERMINAL_STATES,
+    cancel_periodical_batch_run,
+    ingest_periodical_batch_results,
+    load_periodical_batch_registry,
+    mark_batch_issue_uploaded,
+    refresh_periodical_batch_run,
+    remove_periodical_batch_run,
+    run_docai_fallback_for_items,
+    submit_periodical_batch_run,
+)
 from src.mediawiki_uploader import upload_to_bahaiworks, API_URL, fetch_wikitext, inject_text_into_page, get_csrf_token, cleanup_page_seams
 
 # --- Configuration ---
@@ -721,6 +733,223 @@ def run_parallel_proofreading(
     return all_extracted_text, checkpoint_path
 
 
+SWEEPER_BATCH_STATE_PATH = Path(project_root) / "sweeper_batch_jobs.json"
+
+
+def _apply_sweeper_batch_run(run_id):
+    """Downloads sweeper batch outputs, runs DocAI fallback on blocked pages, injects wikitext, and uploads."""
+    prog = st.progress(0)
+    status_box = st.container(border=True)
+    log_area = st.empty()
+
+    def _cb(msg, pct):
+        log_area.info(msg)
+        prog.progress(min(1.0, max(0.0, pct)))
+
+    updated_run, ingested_cnt, fallback_items = ingest_periodical_batch_results(
+        run_id, state_path=SWEEPER_BATCH_STATE_PATH, progress_callback=_cb
+    )
+    items = updated_run.get("issues", [])
+
+    if fallback_items:
+        status_box.warning(f"🤖 Running DocAI fallback for **{len(fallback_items)}** blocked/missing page(s)...")
+        fb_prog = st.progress(0)
+        run_docai_fallback_for_items(
+            items,
+            fallback_items,
+            max_workers=10,
+            progress_callback=lambda done, total: fb_prog.progress(done / total if total else 1.0),
+        )
+
+    session = requests.Session()
+    get_csrf_token(session)
+
+    for item in items:
+        if item.get("uploaded"):
+            continue
+        wiki_title = item["wiki_title"]
+        pdf_filename = item["pdf_filename"]
+        anchor_pdf_page = item.get("anchor_pdf_page")
+        scope_end = item.get("scope_end")
+        pages_to_process = item.get("pages_to_process", [])
+        wip_file_path = item["wip_file_path"]
+        temp_path = item["temp_master_path"]
+
+        if not os.path.exists(temp_path):
+            status_box.warning(f"⚠️ No checkpoint found for `{wiki_title}` — skipping.")
+            continue
+        try:
+            with open(temp_path, "r", encoding="utf-8") as f:
+                extracted = {int(k): v for k, v in json.load(f).items() if isinstance(v, str)}
+        except Exception as e:
+            status_box.error(f"❌ Failed reading checkpoint for `{wiki_title}`: {e}")
+            continue
+
+        if os.path.exists(wip_file_path):
+            with open(wip_file_path, "r", encoding="utf-8") as f:
+                current_text = f.read()
+        else:
+            current_text, err = fetch_wikitext(wiki_title, session=session)
+            if err or not current_text:
+                status_box.error(f"❌ Could not fetch `{wiki_title}`: {err}")
+                continue
+            current_text = normalize_page_templates(current_text, session)
+            if item.get("process_header_flag"):
+                current_text = process_header(current_text, wiki_title, session=session)
+
+        for page_num in pages_to_process:
+            final_text = extracted.get(page_num, "")
+            correct_label = calculate_page_label(page_num, anchor_pdf_page)
+            if final_text.strip() == "--BLANK--":
+                current_text = remove_tag_by_page_num(current_text, pdf_filename, page_num)
+            else:
+                current_text = find_and_fix_tag_by_page_num(current_text, pdf_filename, page_num, correct_label)
+                if final_text:
+                    final_wikitext, inject_err = inject_text_into_page(current_text, correct_label, final_text, pdf_filename)
+                    if not inject_err:
+                        current_text = final_wikitext
+            if scope_end is not None and page_num == scope_end and "__NOTOC__" not in current_text:
+                current_text += "\n__NOTOC__"
+
+        cleaned_text = cleanup_page_seams(current_text)
+        cleaned_text = re.sub(r'https?://(?:www\.)?youtu\.be/([a-zA-Z0-9_-]+)', r'https://www.youtube.com/watch?v=\1', cleaned_text)
+        summary = item.get("edit_summary") or f"Bot: Batch Proofread ({wiki_title})"
+        res = upload_to_bahaiworks(wiki_title, cleaned_text, summary, session=session)
+        if res.get('edit', {}).get('result') == 'Success':
+            mark_batch_issue_uploaded(run_id, wiki_title, state_path=SWEEPER_BATCH_STATE_PATH)
+            if item.get("member_index") is not None:
+                save_state(item["member_index"] + 1, 1, wiki_title)
+            for p in (wip_file_path, temp_path):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            status_box.success(f"✅ Uploaded `{wiki_title}`")
+        else:
+            status_box.error(f"❌ Upload failed for `{wiki_title}`: {res}")
+            break
+
+    st.success(f"🎉 Sweeper batch run `{run_id}` complete!")
+    st.rerun()
+
+
+def _poll_sweeper_batch_until_ready(run_id, poll_interval_sec=60):
+    """Polls a Sweeper Batch Run every `poll_interval_sec`s and downloads/uploads once all shards finish."""
+    st.info("🔁 Auto-polling Gemini Batch API. Reload or close this tab anytime to stop polling without affecting Google Batch jobs.")
+    status_holder = st.empty()
+    countdown_holder = st.empty()
+
+    while True:
+        try:
+            updated_run = refresh_periodical_batch_run(run_id, state_path=SWEEPER_BATCH_STATE_PATH)
+        except Exception as e:
+            status_holder.warning(f"⚠️ Transient poll error ({e}). Will retry on next tick...")
+            for rem in range(poll_interval_sec, 0, -1):
+                countdown_holder.caption(f"Next check in {rem}s...")
+                time.sleep(1)
+            continue
+
+        shards = updated_run.get("shards", [])
+        succ_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"))
+        failed_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"))
+        all_terminal = bool(shards) and all(s.get("state") in BATCH_TERMINAL_STATES for s in shards)
+
+        shard_summary = ", ".join(
+            f"S{s.get('shard_index', 0) + 1}: `{s.get('state', '?').replace('JOB_STATE_', '')}` ({s.get('page_count', 0)}p)"
+            for s in shards
+        )
+        status_holder.markdown(
+            f"**Last checked at `{time.strftime('%H:%M:%S')}`** — Shards: **{succ_shards}/{len(shards)}** succeeded"
+            + (f" ({failed_shards} failed/cancelled)" if failed_shards else "")
+            + f"  \n{shard_summary}"
+        )
+
+        if all_terminal:
+            countdown_holder.empty()
+            if succ_shards > 0:
+                _apply_sweeper_batch_run(run_id)
+            else:
+                st.error("❌ All shards ended without succeeding. Nothing to download.")
+            return
+
+        for rem in range(poll_interval_sec, 0, -1):
+            countdown_holder.caption(f"Next check in {rem}s...")
+            time.sleep(1)
+
+
+def render_sweeper_batch_panel(key_prefix="sw"):
+    """Renders the full-width persistent Async Gemini Batch Jobs panel for Category Sweeper."""
+    runs = load_periodical_batch_registry(SWEEPER_BATCH_STATE_PATH)
+    if not runs:
+        return
+
+    with st.expander(f"📦 Async Sweeper Batch Jobs ({len(runs)} saved)", expanded=True):
+        for run in runs:
+            run_id = run["run_id"]
+            shards = run.get("shards", [])
+            items = run.get("issues", [])
+            succ_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"))
+            failed_shards = sum(1 for s in shards if s.get("state") in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"))
+            all_terminal = bool(shards) and all(s.get("state") in BATCH_TERMINAL_STATES for s in shards)
+            uploaded_cnt = sum(1 for it in items if it.get("uploaded"))
+
+            with st.container(border=True):
+                st.markdown(
+                    f"**`{run.get('display_name', run_id)}`** — "
+                    f"**{len(items)}** page(s) (**{run.get('submitted_pages', 0)}** submitted / **{run.get('total_pages', 0)}** total PDF pages) | "
+                    f"Shards: **{succ_shards}/{len(shards)}** succeeded"
+                    + (f" ({failed_shards} failed/cancelled)" if failed_shards else "")
+                    + f" | Uploaded: **{uploaded_cnt}/{len(items)}**"
+                )
+                shard_summary = ", ".join(
+                    f"S{s.get('shard_index', 0) + 1}: `{s.get('state', '?').replace('JOB_STATE_', '')}` ({s.get('page_count', 0)}p)"
+                    for s in shards
+                )
+                st.caption(f"Created: {run.get('created_at', '')[:19]} UTC | {shard_summary}")
+
+                bc1, bc2, bc3, bc4, bc5 = st.columns([1.2, 1.3, 2.3, 1.0, 1.0])
+                with bc1:
+                    refresh_clicked = st.button("🔄 Refresh", key=f"{key_prefix}_bref_{run_id}", use_container_width=True)
+                with bc2:
+                    poll_clicked = st.button(
+                        "🔁 Poll for Me",
+                        key=f"{key_prefix}_bpoll_{run_id}",
+                        disabled=all_terminal,
+                        use_container_width=True,
+                        help="Polls every 60s and automatically downloads, runs DocAI rescue, and uploads when done.",
+                    )
+                with bc3:
+                    can_apply = all_terminal and succ_shards > 0 and uploaded_cnt < len(items)
+                    apply_clicked = st.button(
+                        "⬇️ Download, DocAI Rescue & Upload" if all_terminal else "⏳ Waiting for All Shards...",
+                        key=f"{key_prefix}_bapply_{run_id}",
+                        type="primary",
+                        disabled=not can_apply,
+                        use_container_width=True,
+                    )
+                with bc4:
+                    cancel_clicked = st.button("🛑 Cancel", key=f"{key_prefix}_bcancel_{run_id}", disabled=all_terminal, use_container_width=True)
+                with bc5:
+                    remove_clicked = st.button("🗑️ Remove", key=f"{key_prefix}_brem_{run_id}", use_container_width=True)
+
+                if refresh_clicked:
+                    with st.spinner("Polling Gemini Batch API..."):
+                        refresh_periodical_batch_run(run_id, state_path=SWEEPER_BATCH_STATE_PATH)
+                    st.rerun()
+                if poll_clicked:
+                    _poll_sweeper_batch_until_ready(run_id, poll_interval_sec=60)
+                if apply_clicked:
+                    _apply_sweeper_batch_run(run_id)
+                if cancel_clicked:
+                    with st.spinner("Cancelling active shards..."):
+                        cancel_periodical_batch_run(run_id, state_path=SWEEPER_BATCH_STATE_PATH)
+                    st.rerun()
+                if remove_clicked:
+                    remove_periodical_batch_run(run_id, state_path=SWEEPER_BATCH_STATE_PATH)
+                    st.rerun()
+
+
 # ==============================================================================
 # 2. STATE MANAGEMENT
 # ==============================================================================
@@ -792,14 +1021,119 @@ tab_auto, tab_manual = st.tabs(["🤖 Auto Category Sweeper", "🎯 Manual Targe
 # ==============================================================================
 with tab_auto:
     # Layout
-    col1, col2 = st.columns([1, 1])
+    col1, col_bn, col_bbtn, col2 = st.columns([1.3, 0.7, 1.8, 1.0])
     with col1:
-        start_btn = st.button("🚀 Start Sweeper", type="primary", use_container_width=True)
+        start_btn = st.button("🚀 Start Sweeper (Live)", type="primary", use_container_width=True)
+    with col_bn:
+        auto_batch_n = st.number_input("Batch Count", min_value=1, max_value=100, value=10, step=1, label_visibility="collapsed")
+    with col_bbtn:
+        auto_batch_btn = st.button(
+            f"📦 Submit Next {int(auto_batch_n)} Book(s) to Gemini Batch API (50% Off)",
+            disabled=(ocr_strategy == "DocAI Only"),
+            use_container_width=True,
+        )
     with col2:
-        stop_btn = st.button("🛑 Stop After Current Page", use_container_width=True)
+        stop_btn = st.button("🛑 Stop", use_container_width=True)
+
+    render_sweeper_batch_panel(key_prefix="auto")
 
     status_container = st.container(border=True)
     log_area = st.empty()
+
+    if auto_batch_btn:
+        session = requests.Session()
+        try:
+            with st.spinner("🔐 Authenticating with MediaWiki..."):
+                get_csrf_token(session)
+        except Exception as e:
+            st.error(f"Authentication Failed: {e}")
+            st.stop()
+
+        with st.spinner("Indexing Local PDFs & Fetching Category..."):
+            pdf_index = build_pdf_index(input_folder)
+            members = get_category_members("Category:Pages_needing_proofreading", session=session)
+
+        start_idx = state['member_index']
+        prepared_items = []
+        prep_status = st.empty()
+        prep_prog = st.progress(0)
+
+        for i in range(start_idx, len(members)):
+            if len(prepared_items) >= int(auto_batch_n):
+                break
+            wiki_title = members[i]['title']
+            if any(wiki_title.startswith(exclude) for exclude in EXCLUDED_TITLES):
+                save_state(i + 1, 1, wiki_title)
+                continue
+
+            wip_file_path = os.path.join(project_root, f"wip_{wiki_title.replace('/', '_')}.txt")
+            if not os.path.exists(wip_file_path):
+                current_text, err = fetch_wikitext(wiki_title, session=session)
+                if err or not current_text:
+                    continue
+                current_text = normalize_page_templates(current_text, session)
+                current_text = process_header(current_text, wiki_title, session=session)
+                with open(wip_file_path, "w", encoding="utf-8") as f:
+                    f.write(current_text)
+            else:
+                with open(wip_file_path, "r", encoding="utf-8") as f:
+                    current_text = f.read()
+
+            file_match = re.search(r'file\s*=\s*([^|}\n]+)', current_text, re.IGNORECASE)
+            if not file_match:
+                continue
+            pdf_filename = file_match.group(1).strip()
+            local_path = pdf_index.get(pdf_filename)
+            if not local_path:
+                continue
+            try:
+                with fitz.open(local_path) as doc:
+                    total_pdf_pages = len(doc)
+            except Exception:
+                continue
+
+            anchor_pdf_page = find_anchor_offset(current_text)
+            is_text_subpage = wiki_title.endswith("/Text")
+            scope_start, scope_end = get_processing_bounds(current_text, total_pdf_pages, is_text_subpage)
+            start_pdf_page = max(state['pdf_page_num'], scope_start) if i == start_idx else scope_start
+            pages_to_process = list(range(start_pdf_page, scope_end + 1))
+            if not pages_to_process:
+                continue
+
+            safe_pdf = os.path.basename(pdf_filename)
+            prepared_items.append({
+                "wiki_title": wiki_title,
+                "book_title": wiki_title.rsplit("/", 1)[0] if wiki_title.endswith("/Text") else wiki_title.split("/", 1)[0],
+                "pdf_filename": pdf_filename,
+                "pdf_path": local_path,
+                "page_count": len(pages_to_process),
+                "pages_to_process": pages_to_process,
+                "anchor_pdf_page": anchor_pdf_page,
+                "scope_end": scope_end,
+                "member_index": i,
+                "process_header_flag": True,
+                "edit_summary": f"Bot: Auto Batch Proofread Full Range (Ended PDF {scope_end})",
+                "wip_file_path": wip_file_path,
+                "temp_master_path": os.path.join(project_root, f"temp_{safe_pdf}_checkpoint.json"),
+                "uploaded": False,
+            })
+
+        if not prepared_items:
+            st.warning("No matching local PDFs found in the upcoming category entries.")
+        else:
+            try:
+                rec = submit_periodical_batch_run(
+                    prepared_issues=prepared_items,
+                    base_title=f"Sweeper_{len(prepared_items)}_books",
+                    shard_size=500,
+                    state_path=SWEEPER_BATCH_STATE_PATH,
+                    progress_callback=lambda msg, pct: (prep_status.info(msg), prep_prog.progress(min(1.0, max(0.0, pct)))),
+                )
+                st.success(f"🎉 Submitted Batch Run `{rec['run_id']}`: **{len(rec['shards'])}** shard(s), **{rec['submitted_pages']}** page(s)!")
+                time.sleep(1.5)
+                st.rerun()
+            except Exception as e:
+                st.error(f"❌ Batch submission failed: {e}")
 
     if start_btn:
         # 1. SETUP SHARED SESSION
@@ -1001,8 +1335,111 @@ with tab_manual:
     with c2:
         manual_range = st.text_input("Book Page Range (e.g. 46-63 or 'frontmatter' or 'all')", placeholder="e.g. 46-63, 70")
     
-    start_manual_btn = st.button("🎯 Process Range", type="primary")
-    manual_stop_btn = st.button("🛑 Stop Manual Process")
+    mc1, mc2, mc3 = st.columns([1.3, 1.8, 0.9])
+    with mc1:
+        start_manual_btn = st.button("🎯 Process Range (Live)", type="primary", use_container_width=True)
+    with mc2:
+        manual_batch_btn = st.button(
+            "📦 Submit Range to Gemini Batch API — 50% Off",
+            disabled=(ocr_strategy == "DocAI Only"),
+            use_container_width=True,
+        )
+    with mc3:
+        manual_stop_btn = st.button("🛑 Stop", use_container_width=True)
+
+    render_sweeper_batch_panel(key_prefix="manual")
+
+    if manual_batch_btn and manual_title and manual_range:
+        session = requests.Session()
+        try:
+            with st.spinner("🔐 Authenticating with MediaWiki..."):
+                get_csrf_token(session)
+        except Exception as e:
+            st.error(f"Authentication Failed: {e}")
+            st.stop()
+
+        range_input = manual_range.strip().lower()
+        is_frontmatter = range_input == "frontmatter"
+        is_all = range_input == "all"
+        if not is_frontmatter and not is_all:
+            target_labels = parse_page_range(manual_range)
+            if not target_labels:
+                st.error("Invalid page range.")
+                st.stop()
+
+        with st.spinner("Indexing Local PDFs..."):
+            pdf_index = build_pdf_index(input_folder)
+
+        current_text, err = fetch_wikitext(manual_title, session=session)
+        if err or not current_text:
+            st.error(f"Could not fetch {manual_title}: {err}")
+            st.stop()
+        current_text = normalize_page_templates(current_text, session)
+        if is_all:
+            current_text = process_header(current_text, manual_title, session=session)
+
+        file_match = re.search(r'file\s*=\s*([^|}\n]+)', current_text, re.IGNORECASE)
+        if not file_match:
+            st.error("No 'file=' parameter found.")
+            st.stop()
+        pdf_filename = file_match.group(1).strip()
+        local_path = pdf_index.get(pdf_filename)
+        if not local_path:
+            st.error(f"PDF '{pdf_filename}' not found locally.")
+            st.stop()
+        with fitz.open(local_path) as doc:
+            total_pdf_pages = len(doc)
+
+        anchor_pdf_page = find_anchor_offset(current_text)
+        if anchor_pdf_page is None:
+            anchor_pdf_page = 1
+        _, scope_end = get_processing_bounds(current_text, total_pdf_pages, manual_title.endswith("/Text"))
+
+        if is_frontmatter:
+            if anchor_pdf_page <= 1:
+                st.error("No frontmatter detected (Anchor is PDF page 1).")
+                st.stop()
+            pdf_targets = list(range(1, anchor_pdf_page))
+        elif is_all:
+            pdf_targets = list(range(1, scope_end + 1))
+        else:
+            pdf_targets = [bp + anchor_pdf_page - 1 for bp in target_labels]
+
+        wip_file_path = os.path.join(project_root, f"wip_manual_{manual_title.replace('/', '_')}.txt")
+        with open(wip_file_path, "w", encoding="utf-8") as f:
+            f.write(current_text)
+
+        safe_pdf = os.path.basename(pdf_filename)
+        m_prog = st.progress(0)
+        m_status = st.empty()
+        try:
+            rec = submit_periodical_batch_run(
+                prepared_issues=[{
+                    "wiki_title": manual_title,
+                    "book_title": manual_title.rsplit("/", 1)[0] if manual_title.endswith("/Text") else manual_title.split("/", 1)[0],
+                    "pdf_filename": pdf_filename,
+                    "pdf_path": local_path,
+                    "page_count": len(pdf_targets),
+                    "pages_to_process": pdf_targets,
+                    "anchor_pdf_page": anchor_pdf_page,
+                    "scope_end": scope_end,
+                    "member_index": None,
+                    "process_header_flag": is_all,
+                    "edit_summary": f"Bot: Manual Batch Proofread Range ({manual_range})",
+                    "wip_file_path": wip_file_path,
+                    "temp_master_path": os.path.join(project_root, f"temp_{safe_pdf}_checkpoint.json"),
+                    "uploaded": False,
+                }],
+                base_title=manual_title,
+                shard_size=500,
+                state_path=SWEEPER_BATCH_STATE_PATH,
+                progress_callback=lambda msg, pct: (m_status.info(msg), m_prog.progress(min(1.0, max(0.0, pct)))),
+            )
+            st.success(f"🎉 Submitted Batch Run `{rec['run_id']}`: **{len(rec['shards'])}** shard(s), **{rec['submitted_pages']}** page(s)!")
+            time.sleep(1.5)
+            st.rerun()
+        except Exception as e:
+            st.error(f"❌ Batch submission failed: {e}")
 
     if start_manual_btn and manual_title and manual_range:
         # 1. SETUP SHARED SESSION
