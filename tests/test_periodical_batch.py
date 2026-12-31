@@ -55,6 +55,8 @@ class _FakeBatchesAPI:
     def get(self, name):
         st = self.states[name]
         out_f = self.output_files.get(name)
+        dest = SimpleNamespace(file_name=out_f) if out_f else None
+        return SimpleNamespace(name=name, state=SimpleNamespace(name=st), dest=dest, error=None)
 
 
 class TestPeriodicalBatch(unittest.TestCase):
@@ -154,6 +156,3 @@ class TestPeriodicalBatch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-        dest = SimpleNamespace(file_name=out_f) if out_f else None
-        return SimpleNamespace(name=name, state=SimpleNamespace(name=st), dest=dest, error=None)

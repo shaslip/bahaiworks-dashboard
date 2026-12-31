@@ -273,6 +273,14 @@ def submit_periodical_batch_run(
         "shards": shards,
         "issues": prepared_issues,
         "completed": False,
+    }
+    registry = load_periodical_batch_registry(state_path)
+    registry.insert(0, record)
+    save_periodical_batch_registry(registry, state_path)
+
+    if progress_callback:
+        progress_callback(f"✅ Submitted {len(shards)} batch shard(s) ({len(work_items)} pages)!", 1.0)
+    return record
 
 
 def refresh_periodical_batch_run(
@@ -377,6 +385,9 @@ def remove_periodical_batch_run(
     run_id: str,
     state_path: Path = PERIODICAL_BATCH_STATE_PATH,
 ) -> None:
+    registry = load_periodical_batch_registry(state_path)
+    registry = [r for r in registry if r.get("run_id") != run_id]
+    save_periodical_batch_registry(registry, state_path)
 
 
 def ingest_periodical_batch_results(
@@ -475,16 +486,3 @@ def ingest_periodical_batch_results(
             1.0,
         )
     return target_run, ingested_count, fallback_items
-
-    registry = load_periodical_batch_registry(state_path)
-    registry = [r for r in registry if r.get("run_id") != run_id]
-    save_periodical_batch_registry(registry, state_path)
-
-    }
-    registry = load_periodical_batch_registry(state_path)
-    registry.insert(0, record)
-    save_periodical_batch_registry(registry, state_path)
-
-    if progress_callback:
-        progress_callback(f"✅ Submitted {len(shards)} batch shard(s) ({len(work_items)} pages)!", 1.0)
-    return record
