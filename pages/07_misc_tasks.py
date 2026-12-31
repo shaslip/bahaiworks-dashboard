@@ -94,7 +94,7 @@ EXCLUSION_LIST = [
     "Author:Office of the Treasurer, United States", "Author:Charles Mason Remey", "Author:Research Department",
     "Author:Study Aids Committee, United States", "Author:Study Outline Committee, United States",
     "Author:NSA, Australia", "Author:NSA, British Isles", "Author:NSA, United States",
-    "Author:NSA, United States and Canada", "Author:NSA, Iran", "Author:NSA, South Africa",
+    "Author:NSA, United States and Canada", "Author:NSA, Iran", "Author:NSA, South Africa", "Author:NSA:Canada",
     "Author:Universal House of Justice"
 ]
 
