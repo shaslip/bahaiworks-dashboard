@@ -10,6 +10,7 @@ from PIL import Image
 import io
 import concurrent.futures
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
 
 # --- Path Setup ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -736,6 +737,178 @@ def run_parallel_proofreading(
 SWEEPER_BATCH_STATE_PATH = Path(project_root) / "sweeper_batch_jobs.json"
 
 
+def normalize_wiki_title_input(raw_input):
+    """Accepts either a plain wiki title or a full https://bahai.works/... URL and returns a clean title."""
+    val = (raw_input or "").strip()
+    if not val:
+        return ""
+    if val.startswith(("http://", "https://")):
+        parsed = urlparse(val)
+        qs = parse_qs(parsed.query)
+        if "title" in qs and qs["title"]:
+            val = qs["title"][0]
+        else:
+            val = parsed.path.lstrip("/")
+            if val.startswith("wiki/"):
+                val = val[5:]
+    val = unquote(val).split("#", 1)[0].strip()
+    return val.replace("_", " ")
+
+
+def _has_page_tag(wikitext, pdf_filename, pdf_page_num):
+    """Returns True if wikitext already contains a {{page|...|file=...|page=X}} tag for this file & page."""
+    target_base = os.path.basename(pdf_filename).lower()
+    for match in re.finditer(r'\{\{page\|(.*?)\}\}', wikitext, re.IGNORECASE | re.DOTALL):
+        params = match.group(1)
+        f_m = re.search(r'file\s*=\s*([^|}\n]+)', params, re.IGNORECASE)
+        p_m = re.search(r'page\s*=\s*(\d+)', params, re.IGNORECASE)
+        if f_m and p_m and int(p_m.group(1)) == pdf_page_num and os.path.basename(f_m.group(1).strip()).lower() == target_base:
+            return True
+    return False
+
+
+def inject_or_append_page(wikitext, pdf_filename, pdf_page_num, correct_label, final_text):
+    """
+    Injects proofread text into an existing {{page}} tag if present; otherwise appends a new
+    {{page|label|file=...|page=N}} block (preserving any existing header and trailing footer/categories).
+    Returns (updated_wikitext, err_or_none).
+    """
+    if final_text.strip() == "--BLANK--":
+        return remove_tag_by_page_num(wikitext, pdf_filename, pdf_page_num), None
+
+    if _has_page_tag(wikitext, pdf_filename, pdf_page_num):
+        updated = find_and_fix_tag_by_page_num(wikitext, pdf_filename, pdf_page_num, correct_label)
+        if not final_text:
+            return updated, None
+        res_wt, err = inject_text_into_page(updated, correct_label, final_text, pdf_filename)
+        return (res_wt if not err else updated), err
+
+    if not final_text:
+        return wikitext, None
+
+    block = f"{{{{page|{correct_label}|file={pdf_filename}|page={pdf_page_num}}}}}\n{final_text.strip()}"
+    footer_m = re.search(r'(\n?\s*(?:__(?:NO)?TOC__|\[\[Category:[^\]]+\]\])\s*)+$', wikitext, re.IGNORECASE)
+    if footer_m:
+        head = wikitext[:footer_m.start()].rstrip()
+        tail = wikitext[footer_m.start():].lstrip("\n")
+        sep = "\n\n" if head else ""
+        return f"{head}{sep}{block}\n{tail}", None
+
+    head = wikitext.rstrip()
+    sep = "\n\n" if head else ""
+    return f"{head}{sep}{block}\n", None
+
+
+def _resolve_manual_target(
+    manual_title_raw,
+    manual_range,
+    manual_pdf_override,
+    manual_range_mode,
+    manual_start_book_page,
+    input_folder,
+    session,
+):
+    """Shared prep for Manual Target Live & Batch: normalizes URL/title, resolves PDF override, and computes pdf_targets."""
+    manual_title = normalize_wiki_title_input(manual_title_raw)
+    if not manual_title:
+        st.error("Please enter a valid Wiki Page Title or URL.")
+        st.stop()
+
+    range_input = manual_range.strip().lower()
+    is_frontmatter = range_input == "frontmatter"
+    is_all = range_input == "all"
+    target_labels = []
+    if not is_frontmatter and not is_all:
+        target_labels = parse_page_range(manual_range)
+        if not target_labels:
+            st.error("Invalid page range.")
+            st.stop()
+
+    log_small(f"🔍 Target Page: <b>{manual_title}</b>", color="#444")
+    current_text, err = fetch_wikitext(manual_title, session=session)
+    if err:
+        log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;ℹ️ Page does not exist yet or is empty ({err}). Will create/populate it.", color="#666")
+        current_text = ""
+    current_text = normalize_page_templates(current_text or "", session)
+    if is_all:
+        current_text = process_header(current_text, manual_title, session=session)
+
+    local_path = None
+    pdf_filename = None
+    override_val = (manual_pdf_override or "").strip().strip('"').strip("'")
+    if override_val:
+        if os.path.isfile(override_val):
+            local_path = override_val
+            pdf_filename = os.path.basename(override_val)
+        else:
+            with st.spinner("Indexing Local PDFs..."):
+                pdf_index = build_pdf_index(input_folder)
+            local_path = pdf_index.get(override_val)
+            if not local_path:
+                lower_map = {k.lower(): (k, v) for k, v in pdf_index.items()}
+                hit = lower_map.get(os.path.basename(override_val).lower())
+                if hit:
+                    pdf_filename, local_path = hit
+            else:
+                pdf_filename = override_val
+            if not local_path:
+                st.error(f"Override PDF '{override_val}' not found locally.")
+                st.stop()
+    else:
+        file_match = re.search(r'file\s*=\s*([^|}\n]+)', current_text, re.IGNORECASE)
+        if not file_match:
+            st.error("No 'file=' parameter found on the wiki page. Enter a filename or full path in **Local PDF Override** above.")
+            st.stop()
+        pdf_filename = file_match.group(1).strip()
+        with st.spinner("Indexing Local PDFs..."):
+            pdf_index = build_pdf_index(input_folder)
+        local_path = pdf_index.get(pdf_filename)
+        if not local_path:
+            st.error(f"PDF '{pdf_filename}' not found locally.")
+            st.stop()
+
+    try:
+        with fitz.open(local_path) as doc:
+            total_pdf_pages = len(doc)
+    except Exception as e:
+        st.error(f"Failed to open PDF: {e}")
+        st.stop()
+
+    existing_anchor = find_anchor_offset(current_text)
+    use_pdf_pages = manual_range_mode.startswith("PDF Pages")
+    _, scope_end = get_processing_bounds(current_text, total_pdf_pages, manual_title.endswith("/Text"))
+
+    if is_frontmatter:
+        anchor_pdf_page = existing_anchor if existing_anchor is not None else 1
+        if anchor_pdf_page <= 1:
+            st.error("No frontmatter detected (Anchor is PDF page 1).")
+            st.stop()
+        pdf_targets = list(range(1, anchor_pdf_page))
+    elif is_all:
+        anchor_pdf_page = existing_anchor if existing_anchor is not None else 1
+        pdf_targets = list(range(1, scope_end + 1))
+    elif use_pdf_pages:
+        pdf_targets = [p for p in target_labels if 1 <= p <= total_pdf_pages]
+        if not pdf_targets:
+            st.error(f"No valid PDF pages in range (PDF has {total_pdf_pages} pages).")
+            st.stop()
+        if (manual_start_book_page or "").strip().isdigit():
+            anchor_pdf_page = pdf_targets[0] - int(manual_start_book_page.strip()) + 1
+        elif existing_anchor is not None:
+            anchor_pdf_page = existing_anchor
+        else:
+            anchor_pdf_page = 1
+        scope_end = pdf_targets[-1]
+    else:
+        anchor_pdf_page = existing_anchor if existing_anchor is not None else 1
+        pdf_targets = [bp + anchor_pdf_page - 1 for bp in target_labels if 1 <= (bp + anchor_pdf_page - 1) <= total_pdf_pages]
+        if not pdf_targets:
+            st.error(f"No valid PDF pages resolved from book range (Anchor={anchor_pdf_page}, PDF pages={total_pdf_pages}).")
+            st.stop()
+
+    return manual_title, current_text, pdf_filename, local_path, pdf_targets, anchor_pdf_page, scope_end, is_all
+
+
 def _apply_sweeper_batch_run(run_id):
     """Downloads sweeper batch outputs, runs DocAI fallback on blocked pages, injects wikitext, and uploads."""
     prog = st.progress(0)
@@ -790,24 +963,17 @@ def _apply_sweeper_batch_run(run_id):
                 current_text = f.read()
         else:
             current_text, err = fetch_wikitext(wiki_title, session=session)
-            if err or not current_text:
+            if err and "not found" not in str(err).lower() and "missing" not in str(err).lower():
                 status_box.error(f"❌ Could not fetch `{wiki_title}`: {err}")
                 continue
-            current_text = normalize_page_templates(current_text, session)
+            current_text = normalize_page_templates(current_text or "", session)
             if item.get("process_header_flag"):
                 current_text = process_header(current_text, wiki_title, session=session)
 
         for page_num in pages_to_process:
             final_text = extracted.get(page_num, "")
             correct_label = calculate_page_label(page_num, anchor_pdf_page)
-            if final_text.strip() == "--BLANK--":
-                current_text = remove_tag_by_page_num(current_text, pdf_filename, page_num)
-            else:
-                current_text = find_and_fix_tag_by_page_num(current_text, pdf_filename, page_num, correct_label)
-                if final_text:
-                    final_wikitext, inject_err = inject_text_into_page(current_text, correct_label, final_text, pdf_filename)
-                    if not inject_err:
-                        current_text = final_wikitext
+            current_text, _ = inject_or_append_page(current_text, pdf_filename, page_num, correct_label, final_text)
             if scope_end is not None and page_num == scope_end and "__NOTOC__" not in current_text:
                 current_text += "\n__NOTOC__"
 
@@ -1033,7 +1199,7 @@ with tab_auto:
             use_container_width=True,
         )
     with col2:
-        stop_btn = st.button("🛑 Stop", use_container_width=True)
+        stop_btn = st.button("🛑 Stop", key="auto_stop_btn", use_container_width=True)
 
     render_sweeper_batch_panel(key_prefix="auto")
 
@@ -1327,29 +1493,56 @@ with tab_auto:
 # TAB 2: MANUAL TARGET (Integrated)
 # ==============================================================================
 with tab_manual:
-    st.markdown("**Mode:** Manually process specific **Book Pages** ({{page|X}}).")
-    
-    c1, c2 = st.columns(2)
+    st.markdown("**Mode:** Proofread any range from a PDF and upload it to any Bahai.works page (URL or title; existing, header-only, or empty).")
+
+    c1, c2 = st.columns([1.6, 1.0])
     with c1:
-        manual_title = st.text_input("Wiki Page Title", placeholder="e.g. Star of the West/Volume 1/Issue 1")
+        manual_title_raw = st.text_input(
+            "Wiki Page Title or Full Bahai.works URL",
+            placeholder="e.g. https://bahai.works/Bahá’í_World/Volume_4/Echoes_from_the_Spheres",
+        )
     with c2:
-        manual_range = st.text_input("Book Page Range (e.g. 46-63 or 'frontmatter' or 'all')", placeholder="e.g. 46-63, 70")
-    
+        manual_range = st.text_input(
+            "Page Range (e.g. 425-432, or 'frontmatter' / 'all')",
+            placeholder="e.g. 425-432 or 46-63, 70",
+        )
+
+    c3, c4, c5 = st.columns([1.8, 1.1, 0.9])
+    with c3:
+        manual_pdf_override = st.text_input(
+            "Local PDF Override (filename or full path — optional if page already has file=)",
+            placeholder="e.g. BW_Volume4.pdf or /path/to/file.pdf",
+        )
+    with c4:
+        manual_range_mode = st.radio(
+            "Range Type",
+            ["PDF Pages (1-based)", "Book Pages (via {{page}} anchor)"],
+            horizontal=True,
+            index=0,
+        )
+    with c5:
+        manual_start_book_page = st.text_input(
+            "Starting Book Page # (optional)",
+            placeholder="e.g. 411",
+            help="If using PDF Pages (e.g. 425-432) and the first page is printed page 411, enter 411 so {{page|411|...|page=425}} tags are labeled accurately.",
+        )
+
     mc1, mc2, mc3 = st.columns([1.3, 1.8, 0.9])
     with mc1:
-        start_manual_btn = st.button("🎯 Process Range (Live)", type="primary", use_container_width=True)
+        start_manual_btn = st.button("🎯 Process Range (Live)", key="manual_live_btn", type="primary", use_container_width=True)
     with mc2:
         manual_batch_btn = st.button(
             "📦 Submit Range to Gemini Batch API — 50% Off",
+            key="manual_batch_btn",
             disabled=(ocr_strategy == "DocAI Only"),
             use_container_width=True,
         )
     with mc3:
-        manual_stop_btn = st.button("🛑 Stop", use_container_width=True)
+        manual_stop_btn = st.button("🛑 Stop", key="manual_stop_btn", use_container_width=True)
 
     render_sweeper_batch_panel(key_prefix="manual")
 
-    if manual_batch_btn and manual_title and manual_range:
+    if manual_batch_btn and manual_title_raw and manual_range:
         session = requests.Session()
         try:
             with st.spinner("🔐 Authenticating with MediaWiki..."):
@@ -1358,53 +1551,9 @@ with tab_manual:
             st.error(f"Authentication Failed: {e}")
             st.stop()
 
-        range_input = manual_range.strip().lower()
-        is_frontmatter = range_input == "frontmatter"
-        is_all = range_input == "all"
-        if not is_frontmatter and not is_all:
-            target_labels = parse_page_range(manual_range)
-            if not target_labels:
-                st.error("Invalid page range.")
-                st.stop()
-
-        with st.spinner("Indexing Local PDFs..."):
-            pdf_index = build_pdf_index(input_folder)
-
-        current_text, err = fetch_wikitext(manual_title, session=session)
-        if err or not current_text:
-            st.error(f"Could not fetch {manual_title}: {err}")
-            st.stop()
-        current_text = normalize_page_templates(current_text, session)
-        if is_all:
-            current_text = process_header(current_text, manual_title, session=session)
-
-        file_match = re.search(r'file\s*=\s*([^|}\n]+)', current_text, re.IGNORECASE)
-        if not file_match:
-            st.error("No 'file=' parameter found.")
-            st.stop()
-        pdf_filename = file_match.group(1).strip()
-        local_path = pdf_index.get(pdf_filename)
-        if not local_path:
-            st.error(f"PDF '{pdf_filename}' not found locally.")
-            st.stop()
-        with fitz.open(local_path) as doc:
-            total_pdf_pages = len(doc)
-
-        anchor_pdf_page = find_anchor_offset(current_text)
-        if anchor_pdf_page is None:
-            anchor_pdf_page = 1
-        _, scope_end = get_processing_bounds(current_text, total_pdf_pages, manual_title.endswith("/Text"))
-
-        if is_frontmatter:
-            if anchor_pdf_page <= 1:
-                st.error("No frontmatter detected (Anchor is PDF page 1).")
-                st.stop()
-            pdf_targets = list(range(1, anchor_pdf_page))
-        elif is_all:
-            pdf_targets = list(range(1, scope_end + 1))
-        else:
-            pdf_targets = [bp + anchor_pdf_page - 1 for bp in target_labels]
-
+        manual_title, current_text, pdf_filename, local_path, pdf_targets, anchor_pdf_page, scope_end, is_all = _resolve_manual_target(
+            manual_title_raw, manual_range, manual_pdf_override, manual_range_mode, manual_start_book_page, input_folder, session
+        )
         wip_file_path = os.path.join(project_root, f"wip_manual_{manual_title.replace('/', '_')}.txt")
         with open(wip_file_path, "w", encoding="utf-8") as f:
             f.write(current_text)
@@ -1441,7 +1590,7 @@ with tab_manual:
         except Exception as e:
             st.error(f"❌ Batch submission failed: {e}")
 
-    if start_manual_btn and manual_title and manual_range:
+    if start_manual_btn and manual_title_raw and manual_range:
         # 1. SETUP SHARED SESSION
         session = requests.Session()
         try:
@@ -1452,76 +1601,11 @@ with tab_manual:
             st.error(f"Authentication Failed: {e}")
             st.stop()
 
-        range_input = manual_range.strip().lower()
-        is_frontmatter = range_input == "frontmatter"
-        is_all = range_input == "all"
-        
-        if not is_frontmatter and not is_all:
-            target_labels = parse_page_range(manual_range)
-            if not target_labels:
-                st.error("Invalid page range.")
-                st.stop()
-                
         current_status_line = st.empty()
-        
-        # 1. Index PDFs
-        with st.spinner("Indexing Local PDFs..."):
-            pdf_index = build_pdf_index(input_folder)
-            
-        # 2. Fetch Text & Prep
-        log_small(f"🔍 Fetching: <b>{manual_title}</b>", color="#444")
-        current_text, err = fetch_wikitext(manual_title, session=session)
-        
-        if err:
-            st.error(f"Could not fetch {manual_title}: {err}")
-            st.stop()
-            
-        # --- Normalize custom templates ---
-        current_text = normalize_page_templates(current_text, session)
-        
-        if is_all:
-            current_text = process_header(current_text, manual_title, session=session)
-            log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;📝 Processed header for 'all' mode.", color="#444")
-            
-        # 3. Find File
-        file_match = re.search(r'file\s*=\s*([^|}\n]+)', current_text, re.IGNORECASE)
-        if not file_match:
-            st.error("No 'file=' parameter found.")
-            st.stop()
-            
-        pdf_filename = file_match.group(1).strip()
-        local_path = pdf_index.get(pdf_filename)
-        
-        if not local_path:
-            st.error(f"PDF '{pdf_filename}' not found locally.")
-            st.stop()
-            
-        # 4. Get Bounds & Anchor
-        try:
-            with fitz.open(local_path) as doc:
-                total_pdf_pages = len(doc)
-        except Exception as e:
-            st.error(f"Failed to open PDF: {e}")
-            st.stop()
-
-        anchor_pdf_page = find_anchor_offset(current_text)
-        if anchor_pdf_page is None: anchor_pdf_page = 1
-
-        is_text_subpage = manual_title.endswith("/Text")
-        _, scope_end = get_processing_bounds(current_text, total_pdf_pages, is_text_subpage)
-        
-        log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;📏 Document ends at PDF Page: {scope_end}", color="#444")
-
-        # Route target pages based on input
-        if is_frontmatter:
-            if anchor_pdf_page <= 1:
-                st.error("No frontmatter detected (Anchor is PDF page 1).")
-                st.stop()
-            pdf_targets = list(range(1, anchor_pdf_page))
-        elif is_all:
-            pdf_targets = list(range(1, scope_end + 1))
-        else:
-            pdf_targets = [bp + anchor_pdf_page - 1 for bp in target_labels]
+        manual_title, current_text, pdf_filename, local_path, pdf_targets, anchor_pdf_page, scope_end, is_all = _resolve_manual_target(
+            manual_title_raw, manual_range, manual_pdf_override, manual_range_mode, manual_start_book_page, input_folder, session
+        )
+        log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;📏 Processing {len(pdf_targets)} page(s) from <b>{pdf_filename}</b> (PDF {pdf_targets[0]}–{pdf_targets[-1]})", color="#444")
 
         progress_bar = st.progress(0)
         
@@ -1540,36 +1624,25 @@ with tab_manual:
         )
 
         # --- SEQUENTIAL MERGE ---
-        st.write("🔄 Merging proofread pages and injecting wikitext...")
+        st.write("🔄 Merging proofread pages and injecting/appending wikitext...")
 
         for idx, pdf_page in enumerate(pdf_targets):
             correct_label = calculate_page_label(pdf_page, anchor_pdf_page)
-            current_status_line.text(f"Merging: Book Page {correct_label}")
-            
+            current_status_line.text(f"Merging: Page {correct_label} (PDF {pdf_page})")
             final_text = all_extracted_text.get(pdf_page, "")
-            
-            if final_text.strip() == "--BLANK--":
-                current_text = remove_tag_by_page_num(current_text, pdf_filename, pdf_page)
-                log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;🗑️ Page {correct_label} returned --BLANK--. Removed tag.", color="gray")
-            else:
-                current_text = find_and_fix_tag_by_page_num(current_text, pdf_filename, pdf_page, correct_label)
 
-                if not final_text:
-                    log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;❌ Processing failed for Page {correct_label}", color="red")
-                else:
-                    # Inject & Replace Locally
-                    final_wikitext, inject_err = inject_text_into_page(current_text, correct_label, final_text, pdf_filename)
-                    if inject_err:
-                        log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;❌ Injection Failed: {inject_err}", color="red")
-                    else:
-                        current_text = final_wikitext
-            
-            # [CLEANUP] Compare current PDF page to scope_end
-            if pdf_page == scope_end:
-                if "__NOTOC__" not in current_text:
-                    current_text += "\n__NOTOC__"
-                    log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;🧹 Appended __NOTOC__ (End of Document)", color="blue")
-            
+            current_text, inject_err = inject_or_append_page(current_text, pdf_filename, pdf_page, correct_label, final_text)
+            if inject_err:
+                log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;❌ Injection Failed ({correct_label}): {inject_err}", color="red")
+            elif final_text.strip() == "--BLANK--":
+                log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;🗑️ Page {correct_label} returned --BLANK--.", color="gray")
+            elif not final_text:
+                log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;❌ Processing failed for Page {correct_label}", color="red")
+
+            if pdf_page == scope_end and "__NOTOC__" not in current_text:
+                current_text += "\n__NOTOC__"
+                log_small(f"&nbsp;&nbsp;&nbsp;&nbsp;🧹 Appended __NOTOC__ (End of Document)", color="blue")
+
             progress_bar.progress((idx + 1) / len(pdf_targets))
             
         # FINAL UPLOAD
