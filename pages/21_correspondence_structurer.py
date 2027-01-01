@@ -261,6 +261,11 @@ with tab_transform:
             value=True,
             key="cs_r_tables",
         )
+        en_page_seams = st.checkbox(
+            "5. Rule 6: Rejoin mid-paragraph `{{page|...}}` splits (premature `</blockquote>`, `\\n\\n` & `:` indents)",
+            value=True,
+            key="cs_r_page_seams",
+        )
         auto_expand_antipodes_pool = st.checkbox(
             "Fetch full `Messages to the Antipodes/*` context in background when running partial subpage selection",
             value=True,
@@ -296,6 +301,7 @@ with tab_transform:
                 enable_headings=en_headings,
                 enable_opening_page=en_open_pg,
                 enable_tables=en_tables,
+                enable_page_seams=en_page_seams,
             )
             target_set = set(target_titles)
             st.session_state["cs_proposals"] = [p for p in all_props if p["Title"] in target_set]

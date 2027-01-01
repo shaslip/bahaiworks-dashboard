@@ -258,6 +258,38 @@ class TestCompilationCleaner(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertIn("OVERLAPPING_PATCH", errs[0])
 
+    def test_rejoin_mid_paragraph_page_seams_in_tier1_and_uploader(self):
+        from src.compilation_cleaner import apply_rejoin_mid_paragraph_page_seams
+        from src.mediawiki_uploader import cleanup_page_seams
+
+        wt = (
+            "<blockquote>\n"
+            "“O ye that stand fast in the Covenant! Bestirred, without rest, and\n"
+            "</blockquote>\n"
+            "{{page|5|file=Test.pdf|page=21}}\n"
+            "steadfast to the end, this is the requirement of servitude.”\n\n"
+            "Next normal paragraph.<sup>33</sup>\n"
+            "</blockquote>\n"
+        )
+        # Fix misplaced closing tag test: separate clean blockquote
+        wt_one = (
+            "<blockquote>\n"
+            "“O ye that stand fast in the Covenant! Bestirred, without rest, and\n"
+            "</blockquote>\n"
+            "{{page|5|file=Test.pdf|page=21}}steadfast to the end, this is the requirement of servitude.”\n\n"
+            "We need but glance at the Words.\n"
+        )
+        cleaned, notes, cnt = apply_rejoin_mid_paragraph_page_seams(wt_one)
+        self.assertEqual(cnt, 1)
+        self.assertEqual(cleaned.lower().count("<blockquote"), 1)
+        self.assertEqual(cleaned.lower().count("</blockquote>"), 1)
+        self.assertIn("requirement of servitude.”\n</blockquote>\n\nWe need", cleaned)
+        self.assertEqual(scan_wikitext_defects(wt_one)["mid_para_page_splits"], 1)
+
+        # Also verify cleanup_page_seams in mediawiki_uploader
+        up_cleaned = cleanup_page_seams(wt_one)
+        self.assertIn("requirement of servitude.”\n</blockquote>\n\nWe need", up_cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

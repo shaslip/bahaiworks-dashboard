@@ -1370,6 +1370,11 @@ def validate_correspondence_invariants(
     if tbl_opens != tbl_closes:
         issues.append(f"Unbalanced wikitables ({tbl_opens} '{{|' vs {tbl_closes} '|}}')")
 
+    bq_opens = len(re.findall(r"<blockquote\b[^>]*>", new_wikitext, flags=re.IGNORECASE))
+    bq_closes = len(re.findall(r"</blockquote\s*>", new_wikitext, flags=re.IGNORECASE))
+    if bq_opens != bq_closes:
+        issues.append(f"Unbalanced <blockquote> tags ({bq_opens} open vs {bq_closes} close)")
+
     if not is_front_or_back_matter(title):
         for ln in new_wikitext.splitlines():
             m = _HEADING_RE.match(ln.strip())
@@ -1414,12 +1419,15 @@ def scan_correspondence_queue(wt_map: dict[str, str], ordered_titles: list[str] 
                 elif len(mh.group(1)) == 3:
                     h3_cnt += 1
 
-        # Dry-run date & symbol-footnote counters on current text
+        # Dry-run date, symbol-footnote & mid-paragraph seam counters on current text
+        from src.page_seam_rejoiner import rejoin_mid_paragraph_page_seams
+
         sym_wt, _, _ = migrate_page_symbol_footnotes(t, wt)
         ast_fn_cnt = max(0, len(_REF_OPEN_RE.findall(sym_wt)) - len(_REF_OPEN_RE.findall(wt)))
         _, _, d_counts = convert_letter_dates_to_h3(t, sym_wt)
         norm_wt, _ = normalize_top_section_heading(t, wt)
         _, open_notes = insert_missing_opening_page_tag(t, norm_wt)
+        _, _, _, seam_cnt = rejoin_mid_paragraph_page_seams(wt, is_index_or_front_matter=is_front_or_back_matter(t))
         refs_cnt = len(_REF_OPEN_RE.findall(wt))
         has_reflist = bool(_REFLIST_RE.search(wt))
         tbl_o = sum(1 for ln in wt.splitlines() if ln.strip().startswith("{|"))
@@ -1440,6 +1448,7 @@ def scan_correspondence_queue(wt_map: dict[str, str], ordered_titles: list[str] 
             "hr": len(hr_blocks),
             "ref": refs_cnt,
             "Missing <references/>": "Yes" if (refs_cnt > 0 and not has_reflist) else "",
+            "Mid-Para Splits": seam_cnt,
             "Tables": f"{tbl_o}/{tbl_c}" if (tbl_o or tbl_c) else "",
             "Page Order": "⚠️ SCRAMBLED" if disorder else "OK",
         })
@@ -1454,11 +1463,13 @@ def transform_correspondence_queue(
     enable_headings: bool = True,
     enable_opening_page: bool = True,
     enable_tables: bool = True,
+    enable_page_seams: bool = True,
 ) -> list[dict[str, Any]]:
     """
     Runs the full multi-page correspondence standardization pipeline across `wt_map`
     and returns approval-ready proposal dicts with diffs, anchor previews, and invariant checks.
     """
+    from src.page_seam_rejoiner import rejoin_mid_paragraph_page_seams
     titles = ordered_titles or sorted(wt_map.keys())
     work_map = dict(wt_map)
     unscramble_notes: dict[str, list[str]] = {}
@@ -1505,6 +1516,13 @@ def transform_correspondence_queue(
         if enable_opening_page:
             curr, pg_notes = insert_missing_opening_page_tag(title, curr)
             notes.extend(pg_notes)
+
+        if enable_page_seams:
+            curr, seam_notes, seam_warns, _ = rejoin_mid_paragraph_page_seams(
+                curr, is_index_or_front_matter=is_front_or_back_matter(title)
+            )
+            notes.extend(seam_notes)
+            warnings.extend(seam_warns)
 
         if enable_tables:
             curr, tbl_notes, tbl_warns = ensure_wikitable_spacing(curr)

@@ -150,6 +150,7 @@ dashboard/
 │   ├── gemini_processor.py              # Gemini API processing logic
 │   ├── mediawiki_uploader.py            # Bahai.works API hooks
 │   ├── ocr_engine.py                    # OCR logic & image generation
+│   ├── page_seam_rejoiner.py            # Mid-paragraph {{page}} & </blockquote> seam rejoiner
 │   ├── processor.py                     # PDF manipulation (PyMuPDF)
 │   ├── sitelink_manager.py              # Sitelink management logic
 │   ├── text_processing.py               # Text manipulation and formatting

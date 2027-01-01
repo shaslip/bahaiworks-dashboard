@@ -266,6 +266,60 @@ class TestCorrespondenceStructurer(unittest.TestCase):
         self.assertIn("=== 12 June 1956<ref>Centered date note.</ref> ===", out)
         self.assertIn("== Footnotes ==\n<references />\n__NOTOC__", out)
 
+    def test_mid_paragraph_blockquote_blank_line_and_colon_seams(self):
+        from src.page_seam_rejoiner import rejoin_mid_paragraph_page_seams
+
+        # 1. BQ_BOTH (`Antipodes/1923` p. 10) + BQ_ONE_MID (`Unfolding Destiny` p. 35)
+        #    + legitimate finished blockquote (`worked her way through.<sup>33</sup></blockquote>`)
+        #    + colon-indented mid-sentence (`Unfolding Destiny` p. 100)
+        #    + mid-sentence \n\n collapse + photo-caption protection + untouched single-\n seam
+        wt = (
+            "<blockquote>\n"
+            "''“Well is it with that fearless warrior, who holds aloft the''\n"
+            "</blockquote>\n"
+            "{{page|10|file=Antipodes.pdf|page=26}}<blockquote>\n"
+            "Standard of Divine Guidance, and obtains the true victory...”\n"
+            "</blockquote>\n\n"
+            "<blockquote>\n"
+            "“The disciples of Christ purged themselves of self and passion,\n"
+            "</blockquote>\n"
+            "{{page|35|file=UD.pdf|page=59}}and with absolute detachment followed in their footsteps!”\n\n"
+            "Having grasped the significance of these words,\n"
+            "{{page|36|file=UD.pdf|page=60}}we continue on a normal single-newline seam.\n\n"
+            "<blockquote>\n"
+            "And she worked her way through.<sup>33</sup>\n"
+            "</blockquote>\n"
+            "{{page|37|file=UD.pdf|page=61}}This was not Mary’s only experience in higher education.\n\n"
+            ":''The books you have sent me are being widely distributed and I am''\n"
+            "{{page|100|file=UD.pdf|page=124}}''sure they will serve to stimulate genuine interest.''\n\n"
+            "''...would for a time confuse the Divine''\n\n"
+            "{{page|19|file=Antipodes.pdf|page=35}}''Message of Bahá’u’lláh, obscure His Covenant.''\n\n"
+            "''Hyde Dunn''\n\n"
+            "{{page|245|file=Antipodes.pdf|page=261}}''James Heggie''\n"
+        )
+        cleaned, notes, warns, cnt = rejoin_mid_paragraph_page_seams(wt)
+        self.assertEqual(cnt, 4)
+        self.assertEqual(warns, [])
+        self.assertEqual(cleaned.lower().count("<blockquote"), 3)
+        self.assertEqual(cleaned.lower().count("</blockquote>"), 3)
+        # 1. BQ_BOTH merged
+        self.assertIn("holds aloft the''\n{{page|10|file=Antipodes.pdf|page=26}}Standard of Divine Guidance", cleaned)
+        # 2. BQ_ONE_MID extended to closing quote
+        self.assertIn("followed in their footsteps!”\n</blockquote>\n\nHaving grasped", cleaned)
+        # 3. Normal single-newline seam left untouched
+        self.assertIn("significance of these words,\n{{page|36|file=UD.pdf|page=60}}we continue", cleaned)
+        # 4. Legitimate finished blockquote before <sup>33</sup> preserved
+        self.assertIn("worked her way through.<sup>33</sup>\n</blockquote>\n{{page|37|file=UD.pdf|page=61}}This was not Mary’s", cleaned)
+        # 5. Colon-indented paragraph kept on single : line with merged ''
+        self.assertIn(
+            ":''The books you have sent me are being widely distributed and I am {{page|100|file=UD.pdf|page=124}}sure they will serve",
+            cleaned,
+        )
+        # 6. Mid-sentence \n\n collapsed to single \n
+        self.assertIn("confuse the Divine''\n{{page|19|file=Antipodes.pdf|page=35}}''Message of Bahá’u’lláh", cleaned)
+        # 7. Standalone photo captions NOT glued together
+        self.assertIn("''Hyde Dunn''\n\n{{page|245|file=Antipodes.pdf|page=261}}''James Heggie''", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

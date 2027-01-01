@@ -474,7 +474,8 @@ def generate_header(current_issue_num, year=None, volume=None):
 
 def cleanup_page_seams(wikitext):
     """
-    Fixes text artifacts at page boundaries safely.
+    Fixes text artifacts at page boundaries safely, including mid-paragraph
+    `</blockquote>`, blank-line (`\\n\\n`), and colon-indented `{{page|...}}` splits.
     """
     # 1. Fix Hyphenated Words (word- \n {{page}} \n suffix)
     wikitext = re.sub(
@@ -489,7 +490,11 @@ def cleanup_page_seams(wikitext):
         r'\1',
         wikitext
     )
-    
+
+    # 3. Rejoin premature </blockquote>, mid-sentence blank lines, and lost : indents across {{page|...}}
+    from src.page_seam_rejoiner import rejoin_mid_paragraph_page_seams
+    wikitext, _, _, _ = rejoin_mid_paragraph_page_seams(wikitext)
+
     return wikitext
 
 def _wrap_spam_url_in_nowiki(content, blocked_text):

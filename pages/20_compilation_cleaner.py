@@ -228,12 +228,13 @@ with tab_scan:
             st.warning(f"No prose pages scanned (skipped {skipped_pdfs} `<pdf>` wrapper page(s)).")
         else:
             df_scan = df_scan.sort_values(by="total_defects", ascending=False).reset_index(drop=True)
-            m1, m2, m3, m4, m5 = st.columns(5)
+            m1, m2, m3, m4, m5, m6 = st.columns(6)
             m1.metric("Pages Scanned", len(df_scan))
             m2.metric("Mid-Quote Headers", int(df_scan["mid_quote_headers"].sum()))
-            m3.metric("Broken Hyphens", int(df_scan["broken_hyphens"].sum()))
-            m4.metric("Hard Wraps", int(df_scan["hard_wraps"].sum()))
-            m5.metric("Ibid. Citations", int(df_scan["ibid_count"].sum()))
+            m3.metric("Mid-Para Page Splits", int(df_scan["mid_para_page_splits"].sum()) if "mid_para_page_splits" in df_scan else 0)
+            m4.metric("Broken Hyphens", int(df_scan["broken_hyphens"].sum()))
+            m5.metric("Hard Wraps", int(df_scan["hard_wraps"].sum()))
+            m6.metric("Ibid. Citations", int(df_scan["ibid_count"].sum()))
             if skipped_pdfs:
                 st.caption(f"Skipped `{skipped_pdfs}` `<pdf>`-only root wrapper page(s).")
 

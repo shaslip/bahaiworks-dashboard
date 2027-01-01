@@ -487,6 +487,16 @@ def apply_fix_malformed_templates(wikitext: str) -> tuple[str, list[str], int]:
     return text, notes, total
 
 
+def apply_rejoin_mid_paragraph_page_seams(wikitext: str) -> tuple[str, list[str], int]:
+    """
+    Tier 1 repair for HTML/MediaWiki block-splitting `{{page|...}}` seams:
+    premature `</blockquote>`, `</blockquote>...<blockquote>`, mid-sentence `\\n\\n`, and lost `:` indents.
+    """
+    from src.page_seam_rejoiner import rejoin_mid_paragraph_page_seams
+    new_wt, notes, _, cnt = rejoin_mid_paragraph_page_seams(wikitext)
+    return new_wt, notes, cnt
+
+
 TIER1_RULES: dict[str, tuple[str, Any]] = {
     "remove_mid_quote_headers": (
         "1. Remove mid-quote running headers (`== ... ==` after `{{page|...}}`)",
@@ -500,12 +510,16 @@ TIER1_RULES: dict[str, tuple[str, Any]] = {
         "3. Fix punctuation-fused `{{page|...}}` (`[.,;:!?]{{page|...}}word` only)",
         apply_fix_fused_page_tags,
     ),
+    "rejoin_mid_paragraph_page_seams": (
+        "4. Rejoin mid-paragraph `{{page|...}}` splits (premature `</blockquote>`, `\\n\\n` & `:` indents)",
+        apply_rejoin_mid_paragraph_page_seams,
+    ),
     "unwrap_hard_newlines": (
-        "4. Unwrap hard single newlines inside prose paragraphs",
+        "5. Unwrap hard single newlines inside prose paragraphs",
         apply_unwrap_hard_newlines,
     ),
     "fix_malformed_templates": (
-        "5. Fix malformed `{{page|...}` / `{{o|...}` / `{{u|...}` braces (syntax-only)",
+        "6. Fix malformed `{{page|...}` / `{{o|...}` / `{{u|...}` braces (syntax-only)",
         apply_fix_malformed_templates,
     ),
 }
@@ -564,6 +578,7 @@ def scan_wikitext_defects(wikitext: str) -> dict[str, int]:
     if not wikitext:
         return {
             "mid_quote_headers": 0,
+            "mid_para_page_splits": 0,
             "broken_hyphens": 0,
             "fused_page_tags": 0,
             "letter_fused_page_tags": 0,
@@ -576,6 +591,7 @@ def scan_wikitext_defects(wikitext: str) -> dict[str, int]:
         }
 
     _, _, c_headers = apply_remove_mid_quote_headers(wikitext)
+    _, _, c_seams = apply_rejoin_mid_paragraph_page_seams(wikitext)
     _, _, c_hyphens = apply_join_line_break_hyphens(wikitext)
     _, _, c_fused = apply_fix_fused_page_tags(wikitext)
     _, _, c_wraps = apply_unwrap_hard_newlines(wikitext)
@@ -587,11 +603,12 @@ def scan_wikitext_defects(wikitext: str) -> dict[str, int]:
     c_ocr = len(_OCR_SUSPECT_RE.findall(wikitext))
 
     total = (
-        c_headers + c_hyphens + c_fused + c_letter_fused
+        c_headers + c_seams + c_hyphens + c_fused + c_letter_fused
         + c_wraps + c_tmpls + c_ibid + c_incons_cit + c_ocr
     )
     return {
         "mid_quote_headers": c_headers,
+        "mid_para_page_splits": c_seams,
         "broken_hyphens": c_hyphens,
         "fused_page_tags": c_fused,
         "letter_fused_page_tags": c_letter_fused,
