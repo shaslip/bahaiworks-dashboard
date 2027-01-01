@@ -208,6 +208,64 @@ class TestCorrespondenceStructurer(unittest.TestCase):
         self.assertIn("|}\n\n== Next Section ==", fixed_tbl)
         self.assertEqual(warns_t, [])
 
+    def test_unfolding_destiny_symbol_footnotes_docai_running_heads_and_dates(self):
+        raw_ud = (
+            "{{header\n | title = [[../]]\n}}\n"
+            "{{page|297|file=Unfolding_Destiny.pdf|page=321}}ROLE IN TEN YEAR CRUSADE (1953-1957)\n"
+            "1953 (Convention)\n"
+            "297\n"
+            "WARMLY CONGRATULATE ASSEMBLED DELEGATES*\n\n"
+            "* First page note.\n"
+            "{{page|298|file=Unfolding_Destiny.pdf|page=322}}'''''17 April 1954*'''''\n\n"
+            "First joint message.\n\n"
+            "'''''20 April 1954'''''**\n\n"
+            "Second message.\n\n"
+            "'''''21 April 1954*'''''\n\n"
+            "I am forwarding you herewith a copy of the Guardian’s\n\n"
+            "----\n"
+            "<small>*Joint Convention Message.<br />\n"
+            "**On report that all territories opened.</small>\n"
+            "{{page|299|file=Unfolding_Destiny.pdf|page=323}}UNFOLDING DESTINY\n"
+            "299\n"
+            "message to the Convention.\n\n"
+            "* Bullet item one\n"
+            "* Bullet item two\n\n"
+            "'''''Naw-Rúz, 1955'''''\n\n"
+            "Text.\n\n"
+            "== To Entire Bahá’í World, 5 January 1956 ==\n\n"
+            "Text.\n\n"
+            "20 March 1956—National Teaching Committee\n\n"
+            "<center>12 June 1956*</center>\n\n"
+            "<div style=\"font-size: 85%;\">*Centered date note.</div>\n"
+            "__NOTOC__\n"
+        )
+        props = transform_correspondence_queue({
+            "Unfolding Destiny/The British role in the Ten Year Crusade": raw_ud
+        })
+        self.assertEqual(len(props), 1)
+        self.assertTrue(props[0]["Approve"])
+        self.assertEqual(props[0]["Warnings"], "")
+        out = props[0]["_new_wikitext"]
+
+        self.assertIn("== The British role in the Ten Year Crusade ==", out)
+        self.assertNotIn("ROLE IN TEN YEAR CRUSADE (1953-1957)", out)
+        self.assertNotIn("UNFOLDING DESTINY\n299", out)
+        self.assertIn("=== 1953 (Convention) ===", out)
+        self.assertIn("DELEGATES<ref>First page note.</ref>", out)
+        self.assertIn('<ref name="p298_ast1_', out)
+        self.assertIn("=== 20 April 1954<ref>On report that all territories opened.</ref> ===", out)
+        self.assertIn(
+            "copy of the Guardian’s {{page|299|file=Unfolding_Destiny.pdf|page=323}}message to the Convention.",
+            out,
+        )
+        # Real bullet lists without inline callouts must remain intact
+        self.assertIn("* Bullet item one\n* Bullet item two", out)
+        self.assertIn("=== Naw-Rúz, 1955 ===", out)
+        self.assertIn("=== To Entire Bahá’í World, 5 January 1956 ===", out)
+        self.assertIn("=== 20 March 1956 — National Teaching Committee ===", out)
+        self.assertIn("=== 12 June 1956<ref>Centered date note.</ref> ===", out)
+        self.assertIn("== Footnotes ==\n<references />\n__NOTOC__", out)
+
 
 if __name__ == "__main__":
     unittest.main()

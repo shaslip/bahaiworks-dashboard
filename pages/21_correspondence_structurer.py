@@ -48,7 +48,8 @@ with col_mode:
         [
             "🧪 Pilot Page (`Messages to the Antipodes/1922`)",
             "📕 Full Volume: `Messages to the Antipodes/*` (41 subpages)",
-            "📗 Preset / Custom Correspondence Prefix",
+            "📗 Full Volume: `Unfolding Destiny/*` (12 subpages)",
+            "📙 Custom Correspondence Prefix",
             "📝 Explicit Page Titles",
         ],
     )
@@ -87,6 +88,23 @@ with col_cfg:
                     st.error(f"Discovery failed: {e}")
 
     elif scope_mode.startswith("📗"):
+        st.info(
+            "Discovers all **12 subpages** under `Unfolding Destiny/` (`The seeds are tended (1922-1944)`, "
+            "`The Six Year Plan (1944-1950)`, `The Africa Plan (1950-1953)`, `The British role in the Ten Year Crusade`, "
+            "`Letters to local Spiritual Assemblies`, `Excerpts from letters to individuals`, plus front/back matter) — "
+            "converting all ~646 letter dates to `=== ... ===`, migrating per-page `*` / `**` / `***` footnotes to `<ref>`, "
+            "and stripping raw DocAI running headers."
+        )
+        if st.button("📥 Discover & Load All `Unfolding Destiny/*` Subpages", type="primary"):
+            with st.spinner("Querying `Unfolding Destiny/` subpages..."):
+                try:
+                    titles = discover_compilation_pages(prefixes=["Unfolding Destiny/"], include_subpages=True)
+                    _reset_cs_queue(titles)
+                    st.success(f"Loaded {len(titles)} subpage(s) under `Unfolding Destiny/`.")
+                except Exception as e:
+                    st.error(f"Discovery failed: {e}")
+
+    elif scope_mode.startswith("📙"):
         chosen_prefs = st.multiselect(
             "Preset Correspondence Prefixes",
             options=CORRESPONDENCE_PRESET_PREFIXES,
@@ -179,13 +197,14 @@ with tab_audit:
         if df_audit.empty:
             st.warning("No pages returned from wiki.")
         else:
-            m1, m2, m3, m4, m5, m6 = st.columns(6)
+            m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
             m1.metric("Subpages Audited", len(df_audit))
             m2.metric("Bold Dates", int(df_audit["bold"].sum()))
             m3.metric("Plain Dates", int(df_audit["plain"].sum()))
             m4.metric("Raw <sup>N</sup>", int(df_audit["sup"].sum()))
-            m5.metric("---- Blocks", int(df_audit["hr"].sum()))
-            m6.metric("Missing Open {{page}}", int((df_audit["Missing Open {{page}}"] == "Yes").sum()))
+            m5.metric("Symbol * FNs", int(df_audit["ast_fn"].sum()) if "ast_fn" in df_audit else 0)
+            m6.metric("---- Blocks", int(df_audit["hr"].sum()))
+            m7.metric("Missing Open {{page}}", int((df_audit["Missing Open {{page}}"] == "Yes").sum()))
 
             scrambled = df_audit[df_audit["Page Order"] != "OK"]["Subpage"].tolist()
             if scrambled:

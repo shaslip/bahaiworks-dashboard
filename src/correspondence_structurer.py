@@ -24,7 +24,11 @@ CORRESPONDENCE_PRESET_PREFIXES: list[str] = [
 
 SECONDARY_QUICK_FIX_TITLES: list[str] = [
     "MUHJ63-86/151/Comments on the Bahá’í Attitude toward Material Suffering",
+    "MUHJ63-86/152/Release of a Compilation on Opposition",
+    "MUHJ63-86/158/A Plan for International Collaboration in Traveling Teaching",
+    "MUHJ63-86/280/Comments on Aspects of the Seven Year Plan",
     "To the Peoples of the World/Part Two: Annotations",
+    "MUHJ86-01/161/Pioneer Needs for the Three Year Plan",
 ]
 
 FRONT_BACK_MATTER_SLUGS: frozenset[str] = frozenset({
@@ -560,12 +564,327 @@ def migrate_footnotes_to_refs(
     return text, notes, warnings
 
 
+def strip_docai_running_heads(title: str, wikitext: str) -> tuple[str, list[str]]:
+    """
+    Removes raw DocAI fallback running headers + standalone printed page numbers right after
+    `{{page|N|...}}` (ONLY when one of the first 3 non-empty lines after `{{page|N|...}}` is
+    literally `str(N)` AND another is an ALL-CAPS book/section running header), rejoining
+    mid-sentence breaks across `{{page|N|...}}`.
+    """
+    tags = parse_book_page_tags(wikitext)
+    if not tags:
+        return wikitext, []
+
+    book_root = title.split("/", 1)[0].strip().replace("_", " ").upper()
+    slug_upper = title.rsplit("/", 1)[-1].strip().replace("_", " ").upper()
+
+    def _is_running_head_line(s: str) -> bool:
+        clean = re.sub(r"[^A-ZÁÍÚḤṢṬḌẒÔ0-9() -]", "", s.upper()).strip()
+        if not clean or len(clean) > 80 or s != s.upper():
+            return False
+        if clean in (book_root, slug_upper, "BIOGRAPHIES", "INDEX", "INTRODUCTION", "PREFACE"):
+            return True
+        # Match shortened chapter running heads like `ROLE IN TEN YEAR CRUSADE (1953-1957)`
+        words = [w for w in re.findall(r"[A-Z]{4,}", clean) if w not in ("THE", "AND", "ROLE")]
+        return bool(words) and all(w in slug_upper or w in book_root for w in words)
+
+    # Process from bottom to top so string offsets stay valid
+    curr = wikitext
+    stripped_cnt = 0
+    for idx in range(len(tags) - 1, -1, -1):
+        t = tags[idx]
+        if t["book_num"] is None:
+            continue
+        p_str = str(t["book_num"])
+        end_slice = tags[idx + 1]["start"] if idx + 1 < len(tags) else len(curr)
+        slice_body = curr[t["end"]:end_slice]
+        s_lines = slice_body.splitlines(keepends=True)
+
+        nonempty_idxs = [i for i, ln in enumerate(s_lines) if ln.strip()][:3]
+        if len(nonempty_idxs) < 2:
+            continue
+
+        num_line_i = next((i for i in nonempty_idxs if s_lines[i].strip() == p_str), None)
+        head_line_i = next((i for i in nonempty_idxs if i != num_line_i and _is_running_head_line(s_lines[i].strip())), None)
+        if num_line_i is None or head_line_i is None:
+            continue
+
+        drop_set = {num_line_i, head_line_i}
+        kept_lines = [ln for i, ln in enumerate(s_lines) if i not in drop_set]
+        new_slice_body = "".join(kept_lines).lstrip("\r\n")
+
+        before_tag = curr[:t["start"]]
+        prev_lines = [ln.strip() for ln in before_tag.splitlines() if ln.strip()]
+        prev_tail = re.sub(r"(?:''+|<br\s*/?>)\s*$", "", prev_lines[-1], flags=re.IGNORECASE) if prev_lines else ""
+        first_after = new_slice_body.splitlines()[0].strip() if new_slice_body.strip() else ""
+        after_unq = re.sub(r"^''+", "", first_after)
+
+        mid_sent = (
+            bool(prev_tail)
+            and bool(first_after)
+            and not _is_new_block_after_page(first_after)
+            and _parse_letter_date_line(first_after, title.rsplit("/", 1)[-1]) is None
+            and (not _TERMINAL_PUNCT_RE.search(prev_tail) or (bool(after_unq) and after_unq[0].islower()))
+        )
+        after_slice = curr[end_slice:]
+        if mid_sent:
+            curr = before_tag.rstrip() + " " + t["tag"] + new_slice_body + after_slice
+        else:
+            sep_after = "\n" if (new_slice_body and not new_slice_body.startswith("\n")) else ""
+            curr = before_tag + t["tag"] + sep_after + new_slice_body + after_slice
+        stripped_cnt += 1
+
+    notes = [f"Removed {stripped_cnt} raw DocAI running header(s)/page number(s)"] if stripped_cnt else []
+    return curr, notes
+
+
+_SYM_FN_LINE_RE = re.compile(
+    r"^(?:<nowiki>)?(\*{1,3})(?:</nowiki>)?(?![\*])[ \t]*(.+)$"
+)
+_FN_WRAPPER_TAG_RE = re.compile(
+    r"</?small\s*>|<div\b[^>]*font-size:\s*(?:7\d|8\d|9\d)%[^>]*>|</div>",
+    re.IGNORECASE,
+)
+
+
+def _strip_fn_wrappers(line: str) -> str:
+    if re.search(r"<div\b[^>]*font-size:\s*(?:7\d|8\d|9\d)%", line, flags=re.IGNORECASE):
+        return _FN_WRAPPER_TAG_RE.sub("", line)
+    return _SMALL_TAG_RE.sub("", line)
+
+
+def _extract_symbol_fn_defs_from_lines(block_lines: list[str]) -> dict[str, str] | None:
+    """
+    Parses 1–3 asterisk footnote lines (`*`, `**`, `***`, optionally wrapped in `<small>`,
+    `<div style="font-size: 85-90%">`, `<nowiki>*</nowiki>`, or joined with `<br />`) into `{"*": text, ...}`.
+    Returns `None` if any non-empty line in `block_lines` is not part of a valid symbol footnote.
+    """
+    defs: dict[str, str] = {}
+    curr_sym: str | None = None
+
+    for raw in block_lines:
+        had_wrapper = bool(_SMALL_TAG_RE.search(raw) or re.search(r"<div\b[^>]*font-size:", raw, flags=re.IGNORECASE))
+        cleaned = _strip_fn_wrappers(raw).strip()
+        if not cleaned:
+            continue
+        segments = re.split(r"<br\s*/?>\s*(?=(?:<nowiki>)?\*{1,3}(?:</nowiki>)?(?![\*]))", cleaned, flags=re.IGNORECASE)
+        for seg in segments:
+            seg_s = re.sub(r"(?:<br\s*/?>)+\s*$", "", seg.strip(), flags=re.IGNORECASE).strip()
+            if not seg_s:
+                continue
+            m_sym = _SYM_FN_LINE_RE.match(seg_s)
+            if m_sym:
+                sym = m_sym.group(1)
+                defs[sym] = m_sym.group(2).strip()
+                curr_sym = sym
+            elif curr_sym is not None and had_wrapper:
+                defs[curr_sym] = (defs[curr_sym] + " " + seg_s).strip()
+            else:
+                return None
+
+    return defs if defs else None
+
+
+def _is_candidate_symbol_fn_start(line: str) -> bool:
+    s = _strip_fn_wrappers(line).strip()
+    return bool(_SYM_FN_LINE_RE.match(s))
+
+
+def migrate_page_symbol_footnotes(title: str, wikitext: str) -> tuple[str, list[str], list[str]]:
+    """
+    Migrates per-printed-page symbol footnotes (`*`, `**`, `***` — as used across
+    `Unfolding Destiny/*`) to inline `<ref>...</ref>` tags + `== Footnotes ==\\n<references />`,
+    strictly requiring every symbol in a footnote block to match an inline callout earlier on
+    the same `{{page|N|...}}` slice, and rejoining mid-sentence breaks across `{{page|N+1|...}}`.
+    """
+    if is_front_or_back_matter(title):
+        return wikitext, [], []
+
+    tags = parse_book_page_tags(wikitext)
+    if not tags:
+        return wikitext, [], []
+
+    m_notoc = re.search(r"\n*__NOTOC__\s*$", wikitext, flags=re.IGNORECASE)
+    body_end = m_notoc.start() if m_notoc else len(wikitext)
+    footer_tail = wikitext[body_end:]
+    head_prefix = wikitext[:tags[0]["start"]]
+
+    slices: list[dict[str, str]] = []
+    for idx, t in enumerate(tags):
+        s_end = tags[idx + 1]["start"] if idx + 1 < len(tags) else body_end
+        slices.append({
+            "tag": t["tag"],
+            "label": str(t["label"]),
+            "body": wikitext[t["end"]:s_end],
+            "removed_bottom": "",
+        })
+
+    migrated_refs = 0
+    removed_blocks = 0
+    rejoined_seams = 0
+    warnings: list[str] = []
+
+    for sl in slices:
+        lines = sl["body"].splitlines()
+        n = len(lines)
+        pending_prose: list[str] = []
+        removed_at_slice_bottom = False
+        slice_changed = False
+        i = 0
+
+        while i < n:
+            s = lines[i].strip()
+            has_hr = bool(re.match(r"^-{4,}\s*$", s))
+            probe = i + 1 if has_hr else i
+            if has_hr:
+                while probe < n and lines[probe].strip() == "":
+                    probe += 1
+
+            if probe < n and _is_candidate_symbol_fn_start(lines[probe]):
+                j = probe
+                in_unclosed_small = False
+                cand_lines: list[str] = []
+                while j < n:
+                    lj = lines[j].strip()
+                    if not lj:
+                        nxt = j + 1
+                        while nxt < n and lines[nxt].strip() == "":
+                            nxt += 1
+                        if nxt < n and (_is_candidate_symbol_fn_start(lines[nxt]) or in_unclosed_small):
+                            j = nxt
+                            continue
+                        break
+                    if _is_candidate_symbol_fn_start(lj) or in_unclosed_small:
+                        cand_lines.append(lines[j])
+                        opens_sm = len(re.findall(r"<small\s*>", lines[j], flags=re.IGNORECASE))
+                        closes_sm = len(re.findall(r"</small\s*>", lines[j], flags=re.IGNORECASE))
+                        in_unclosed_small = (in_unclosed_small or opens_sm > closes_sm) and not (closes_sm > opens_sm or (opens_sm and closes_sm))
+                        j += 1
+                    else:
+                        break
+
+                defs = _extract_symbol_fn_defs_from_lines(cand_lines)
+                if defs:
+                    prose_blob = "\n".join(pending_prose)
+                    masked_blob, ref_toks = _mask_inline_refs(prose_blob)
+
+                    all_matched = True
+                    for sym in sorted(defs.keys(), key=len, reverse=True):
+                        k = len(sym)
+                        c_re = re.compile(r"(\S)[ \t]*(?:<nowiki>)?(?<!\*)\*{" + str(k) + r"}(?!\*)(?:</nowiki>)?")
+                        if not c_re.search(masked_blob):
+                            all_matched = False
+                            break
+
+                    if all_matched:
+                        for sym in sorted(defs.keys(), key=len, reverse=True):
+                            k = len(sym)
+                            fn_txt = defs[sym]
+                            c_re = re.compile(r"(\S)[ \t]*(?:<nowiki>)?(?<!\*)\*{" + str(k) + r"}(?!\*)(?:</nowiki>)?")
+                            hits = list(c_re.finditer(masked_blob))
+                            if len(hits) == 1:
+                                masked_blob = c_re.sub(lambda m: f"{m.group(1)}<ref>{fn_txt}</ref>", masked_blob, count=1)
+                                migrated_refs += 1
+                            else:
+                                ref_name = f"p{sl['label']}_ast{k}_{i}"
+                                call_idx = 0
+
+                                def _sub_multi(m: re.Match) -> str:
+                                    nonlocal call_idx, migrated_refs
+                                    call_idx += 1
+                                    migrated_refs += 1
+                                    if call_idx == 1:
+                                        return f'{m.group(1)}<ref name="{ref_name}">{fn_txt}</ref>'
+                                    return f'{m.group(1)}<ref name="{ref_name}" />'
+
+                                masked_blob = c_re.sub(_sub_multi, masked_blob)
+
+                            masked_blob, new_toks = _mask_inline_refs(masked_blob, start_idx=len(ref_toks))
+                            ref_toks.update(new_toks)
+
+                        restored_prose = _unmask_inline_refs(masked_blob, ref_toks)
+                        pending_prose = restored_prose.splitlines()
+                        while pending_prose and pending_prose[-1].strip() == "":
+                            pending_prose.pop()
+                        removed_blocks += 1
+                        slice_changed = True
+                        if all(lines[r].strip() == "" for r in range(j, n)):
+                            removed_at_slice_bottom = True
+                            break
+                        i = j
+                        continue
+                    elif has_hr or any(
+                        re.search(r"<nowiki>\*+</nowiki>|<small\s*>|font-size:", cl, flags=re.IGNORECASE)
+                        for cl in cand_lines
+                    ):
+                        warnings.append(
+                            f"Page {sl['label']}: kept unmatched symbol footnote {list(defs.keys())} (inline '*' missing in OCR)"
+                        )
+
+            pending_prose.append(lines[i])
+            i += 1
+
+        if slice_changed:
+            had_trailing_nl = sl["body"].endswith("\n")
+            sl["body"] = "\n".join(pending_prose) + ("\n" if had_trailing_nl and not removed_at_slice_bottom else "")
+        sl["removed_bottom"] = "1" if removed_at_slice_bottom else ""
+
+    if not migrated_refs and not removed_blocks:
+        return wikitext, [], warnings
+
+    slug = title.rsplit("/", 1)[-1].strip().replace("_", " ")
+    assembled = head_prefix
+    for idx, sl in enumerate(slices):
+        if idx == 0:
+            assembled += sl["tag"] + sl["body"]
+            continue
+        prev_sl = slices[idx - 1]
+        if prev_sl["removed_bottom"]:
+            prev_lines = [ln.strip() for ln in assembled.splitlines() if ln.strip()]
+            prev_tail = re.sub(r"(?:''+|<br\s*/?>)\s*$", "", prev_lines[-1], flags=re.IGNORECASE) if prev_lines else ""
+            cur_body_l = sl["body"].lstrip()
+            first_after = cur_body_l.splitlines()[0].strip() if cur_body_l else ""
+            after_unq = re.sub(r"^''+", "", first_after)
+            mid_sent = (
+                bool(prev_tail)
+                and bool(first_after)
+                and not _is_new_block_after_page(first_after)
+                and _parse_letter_date_line(first_after, slug) is None
+                and (not _TERMINAL_PUNCT_RE.search(prev_tail) or (bool(after_unq) and after_unq[0].islower()))
+            )
+            if mid_sent:
+                assembled = assembled.rstrip() + " " + sl["tag"] + cur_body_l
+                rejoined_seams += 1
+            else:
+                assembled = assembled.rstrip() + "\n\n" + sl["tag"] + sl["body"]
+        else:
+            assembled += sl["tag"] + sl["body"]
+
+    text = assembled + footer_tail
+    notes: list[str] = []
+    if migrated_refs:
+        notes.append(f"Converted {migrated_refs} asterisk footnote(s) to <ref>")
+    if removed_blocks:
+        seam_s = f", rejoined {rejoined_seams} mid-sentence page break(s)" if rejoined_seams else ""
+        notes.append(f"Removed {removed_blocks} symbol footnote block(s){seam_s}")
+
+    if _REF_OPEN_RE.search(text) and not _REFLIST_RE.search(text):
+        m_nt = re.search(r"\n*__NOTOC__\s*$", text, flags=re.IGNORECASE)
+        if m_nt:
+            text = text[:m_nt.start()].rstrip() + "\n\n== Footnotes ==\n<references />\n__NOTOC__\n"
+        else:
+            text = text.rstrip() + "\n\n== Footnotes ==\n<references />\n"
+        notes.append("Added == Footnotes == / <references />")
+
+    return text, notes, warnings
+
+
 # ==============================================================================
 # 4. RULE 1: HEADING HIERARCHY (`== Year ==` -> `=== Letter Date [Recipient] ===`)
 # ==============================================================================
 
 _INLINE_REF_OR_SUP_RE = re.compile(
-    r"<ref\b[^>]*>.*?</ref>|<sup>\s*\d+\s*</sup>",
+    r"<ref\b[^>/]*/>|<ref\b[^>]*>.*?</ref>|<sup>\s*\d+\s*</sup>",
     re.IGNORECASE | re.DOTALL,
 )
 _PROSE_VERB_RE = re.compile(
@@ -574,11 +893,11 @@ _PROSE_VERB_RE = re.compile(
 )
 
 
-def _mask_inline_refs(line: str) -> tuple[str, dict[str, str]]:
+def _mask_inline_refs(line: str, start_idx: int = 0) -> tuple[str, dict[str, str]]:
     tokens: dict[str, str] = {}
 
     def _sub(m: re.Match) -> str:
-        key = f"\x00REF{len(tokens)}\x00"
+        key = f"\x00REF{start_idx + len(tokens)}\x00"
         tokens[key] = m.group(0)
         return key
 
@@ -595,8 +914,8 @@ def _unmask_inline_refs(text: str, tokens: dict[str, str]) -> str:
 def normalize_top_section_heading(title: str, wikitext: str) -> tuple[str, list[str]]:
     """
     Ensures the single top-level subpage heading is `== <Year/Slug> ==` (e.g. `== 1922 ==`,
-    `== 1944 ==`, `== Addendum ==`), fixing `<center><div>'''''1944'''''</div></center>`
-    or bare `Addendum` lines. Leaves front/back matter (`Introduction`, `Preface`, etc.) intact.
+    `== 1944 ==`, `== Addendum ==`, `== The seeds are tended (1922-1944) ==`), fixing
+    `<center><div>'''''1944'''''</div></center>` or bare title lines. Leaves front/back matter intact.
     """
     if is_front_or_back_matter(title):
         return wikitext, []
@@ -618,7 +937,11 @@ def normalize_top_section_heading(title: str, wikitext: str) -> tuple[str, list[
         notes.append(f"Normalized top centered banner to == {slug} ==")
         return text, notes
 
-    # 2. Normalize `== ''Addendum'' ==` or bare `Addendum` line right after header/page tag
+    # 2. Check if an equivalent top-level `== ... ==` heading already exists (case-insensitive)
+    if re.search(rf"^==\s*{re.escape(slug)}(?:<ref\b.*?)?\s*==[ \t]*$", text, flags=re.IGNORECASE | re.MULTILINE):
+        return text, notes
+
+    # 3. Normalize `== ''Addendum'' ==` or bare `Addendum` line right after header/page tag
     bare_slug_re = re.compile(
         rf"^(==\s*)?''{re.escape(slug)}''((?:<ref\b[^>]*>.*?</ref>)?)\s*(==)?[ \t]*$"
         rf"|^{re.escape(slug)}((?:<ref\b[^>]*>.*?</ref>)?)[ \t]*$",
@@ -629,40 +952,40 @@ def normalize_top_section_heading(title: str, wikitext: str) -> tuple[str, list[
         ref_part = m.group(2) or m.group(4) or ""
         return f"== {slug}{ref_part} =="
 
-    if not re.search(rf"^==\s*{re.escape(slug)}(?:<ref\b.*?)?\s*==[ \t]*$", text, flags=re.IGNORECASE | re.MULTILINE):
-        new_text, n_bare = bare_slug_re.subn(_fix_slug, text, count=1)
-        if n_bare:
-            notes.append(f"Normalized top heading to == {slug} ==")
-            return new_text, notes
+    new_text, n_bare = bare_slug_re.subn(_fix_slug, text, count=1)
+    if n_bare:
+        notes.append(f"Normalized top heading to == {slug} ==")
+        return new_text, notes
 
-        # 3. If a 4-digit year subpage is completely missing `== YYYY ==`, insert it at top of body
-        if re.fullmatch(r"19\d{2}", slug):
-            pref, body, foot = _split_prefix_body_footer(text)
-            # If body starts with an opening {{page|...}} tag, put `== YYYY ==` right after that tag
-            m_open_pg = _PAGE_TAG_RE.match(body)
-            if m_open_pg and body[m_open_pg.end():].lstrip().startswith(("'''", "==")):
-                body = f"{m_open_pg.group(0)}\n== {slug} ==\n\n{body[m_open_pg.end():].lstrip()}"
-            else:
-                body = f"== {slug} ==\n\n{body}"
-            rebuilt = "\n".join(p for p in (pref, body, foot) if p).strip() + "\n"
-            notes.append(f"Inserted missing top == {slug} == heading")
-            return rebuilt, notes
-
-    return text, notes
+    # 4. Insert missing `== <Slug> ==` at the top of the correspondence subpage body
+    pref, body, foot = _split_prefix_body_footer(text)
+    m_open_pg = _PAGE_TAG_RE.match(body)
+    if m_open_pg:
+        after_pg = body[m_open_pg.end():].lstrip()
+        body = f"{m_open_pg.group(0)}\n== {slug} ==\n\n{after_pg}"
+    else:
+        body = f"== {slug} ==\n\n{body}"
+    rebuilt = "\n".join(p for p in (pref, body, foot) if p).strip() + "\n"
+    notes.append(f"Inserted missing top == {slug} == heading")
+    return rebuilt, notes
 
 
 _DATE_CORE_FULL_RE = re.compile(
     r"^("
-    + r"\{\{\s*sic\s*\|[^}|]+\|\s*\d{1,2}\s+" + _MONTH_PAT + r"\s+19\d{2}\s*\}\}"
-    + r"|\d{1,2}(?:st|nd|rd|th)?\s+" + _MONTH_PAT + r"\s*,?\s*19\d{2}\*?"
-    + r"|" + _MONTH_PAT + r"\s+19\d{2}\*?"
+    + r"\{\{\s*sic\s*\|[^}|]+\|\s*\d{1,2}\s+" + _MONTH_PAT + r"\s+19\d{2}\s*\}\}\*{0,3}"
+    + r"|Naw-Rúz,?\s*19\d{2}\*{0,3}"
+    + r"|19\d{2}\s*\([^)\n]{3,45}\)\*{0,3}"
+    + r"|\d{1,2}(?:st|nd|rd|th)?\s+" + _MONTH_PAT + r"\s*,?\s*19\d{2}\*{0,3}"
+    + r"|" + _MONTH_PAT + r"\s+19\d{2}\*{0,3}"
     + r")(?![A-Za-z0-9])(.*)$",
     re.IGNORECASE,
 )
 _DATE_BOLD_ONLY_RE = re.compile(
     r"^("
-    + r"\d{1,2}\s+" + _MONTH_PAT + r"(?:\s+\d{1,2}[.:]\d{2}\s*[AP]M)?\*?"
-    + r"|19\d{2}\*?"
+    + r"To\s+[^,\n.]{3,50},\s*\d{1,2}(?:st|nd|rd|th)?\s+" + _MONTH_PAT + r"\s*,?\s*19\d{2}\*{0,3}"
+    + r"|\d{1,2}\s+" + _MONTH_PAT + r"(?:\s+\d{1,2}[.:]\d{2}\s*[AP]M)?\*{0,3}"
+    + r"|19\d{2}\*{0,3}"
+    + r"|Undated\*{0,3}"
     + r")(?![A-Za-z0-9])(.*)$",
     re.IGNORECASE,
 )
@@ -675,11 +998,17 @@ def _parse_letter_date_line(raw_line: str, subpage_slug: str) -> tuple[str, str 
     `source_kind` is `'h2'`, `'h3'`, `'bold'`, or `'plain'`. Returns `None` otherwise.
     """
     s = raw_line.strip()
-    if not s or s.startswith((":", "*", "#", "|", "!", "{|", "|-", "|}", "{{header", "<blockquote", "<center", "<div", "__NOTOC__", "<references")):
+    if not s:
         return None
 
     masked, ref_tokens = _mask_inline_refs(s)
-    if len(masked) > 145:
+    m_center = re.match(r"^<center>\s*([^<\n]+?)\s*</center>$", masked, flags=re.IGNORECASE)
+    if m_center:
+        masked = m_center.group(1).strip()
+
+    if not masked or masked.startswith((":", "*", "#", "|", "!", "{|", "|-", "|}", "{{header", "<blockquote", "<center", "<div", "__NOTOC__", "<references")):
+        return None
+    if len(masked) > 155:
         return None
 
     source_kind = "plain"
@@ -688,27 +1017,25 @@ def _parse_letter_date_line(raw_line: str, subpage_slug: str) -> tuple[str, str 
         hashes, inner = m_h.group(1), m_h.group(2).strip()
         if len(hashes) > 3:
             return None
-        # Skip top subpage heading (`== 1922 ==`, `== Addendum ==`) and `== Footnotes ==`
         inner_no_ref = re.sub(r"\x00REF\d+\x00", "", inner).strip().strip("'")
         if len(hashes) == 2 and inner_no_ref.lower() in (subpage_slug.lower(), "footnotes", "index", "glossary", "preface", "introduction"):
             return None
         source_kind = "h2" if len(hashes) == 2 else "h3"
         work = inner
     else:
-        if "'''" in masked:
+        if "''" in masked or m_center:
             source_kind = "bold"
         work = masked
 
     # Strip trailing <br /> and all bold/italic apostrophe runs (`'''''`, `'''`, `''`)
     work = re.sub(r"(?:<br\s*/?>)+\s*$", "", work, flags=re.IGNORECASE).strip()
     work = re.sub(r"'{2,5}", "", work).strip()
-    if not work:
+    if not work or work.endswith("."):
         return None
 
     m_date = _DATE_CORE_FULL_RE.match(work)
     if not m_date and source_kind in ("bold", "h2", "h3"):
-        # Allow bold/heading cables like `5 November 7.30PM (from London)` or `'''1937''' [NSA]`
-        if work.strip() != subpage_slug:
+        if work.strip().lower() != subpage_slug.lower():
             m_date = _DATE_BOLD_ONLY_RE.match(work)
     if not m_date:
         return None
@@ -716,36 +1043,39 @@ def _parse_letter_date_line(raw_line: str, subpage_slug: str) -> tuple[str, str 
     date_part = re.sub(r"\s+", " ", m_date.group(1)).strip()
     rest = m_date.group(2).strip()
 
-    # Extract any `[Bracketed Recipient]` or `(from Haifa/London)` origin tag
     brackets = re.findall(r"\[[^\]]+\]", rest)
     rest_wo_brackets = re.sub(r"\[[^\]]+\]", "", rest).strip()
 
-    origins = re.findall(r"\(\s*from\s+[^)]+\)", rest_wo_brackets, flags=re.IGNORECASE)
-    rest_rem = re.sub(r"\(\s*from\s+[^)]+\)", "", rest_wo_brackets, flags=re.IGNORECASE).strip()
+    parens = re.findall(r"\([^)\n]{2,65}\)", rest_wo_brackets)
+    rest_rem = re.sub(r"\([^)\n]{2,65}\)", "", rest_wo_brackets).strip()
+
+    dash_quals: list[str] = []
+    m_dash = re.match(r"^[—–-]\s*([A-ZÁÍÚḤṢṬḌẒ][^\x00\n]{2,55})$", re.sub(r"\x00REF\d+\x00", "", rest_rem).strip())
+    if m_dash:
+        dash_quals.append(f"— {m_dash.group(1).strip()}")
+        rest_rem = "".join(re.findall(r"\x00REF\d+\x00", rest_rem))
 
     refs_in_rest = re.findall(r"\x00REF\d+\x00", rest_rem)
     unbracketed_text = re.sub(r"\x00REF\d+\x00", "", rest_rem).strip()
 
-    # Guardrail for unbolded plain lines: reject prose sentences
     if source_kind == "plain" and unbracketed_text:
         if len(unbracketed_text) > 55 or _PROSE_VERB_RE.search(unbracketed_text) or unbracketed_text.endswith("."):
             return None
 
     heading_bits = [date_part]
-    for origin in origins:
-        heading_bits.append(origin.strip())
+    for pq in parens:
+        heading_bits.append(pq.strip())
+    for dq in dash_quals:
+        heading_bits.append(dq)
     for br in brackets:
         heading_bits.append(br.strip())
 
     heading_core = " ".join(heading_bits)
 
     if not unbracketed_text:
-        # Attach inline <ref> directly after the heading text inside `=== ... ===`
         full_h3 = _unmask_inline_refs(f"=== {heading_core}{''.join(refs_in_rest)} ===", ref_tokens)
         return full_h3, None, source_kind
 
-    # Inline unbracketed addressee (e.g. `Mr. James Heggie:` or `Mr H. Fitzner,<ref>...</ref> sec.`)
-    # Move addressee (along with any ref attached to their name) onto the address line below `=== ... ===`
     extra_addr = _unmask_inline_refs(rest_rem.strip(), ref_tokens)
     full_h3 = _unmask_inline_refs(f"=== {heading_core} ===", ref_tokens)
     return full_h3, extra_addr, source_kind
@@ -882,7 +1212,7 @@ def extract_h3_anchors(title: str, wikitext: str) -> list[dict[str, str]]:
         if not m or len(m.group(1)) != 3:
             continue
         raw_h = m.group(2).strip()
-        clean_h = re.sub(r"<ref\b[^>]*>.*?</ref>", "", raw_h, flags=re.IGNORECASE | re.DOTALL)
+        clean_h = re.sub(r"<ref\b[^>/]*/>|<ref\b[^>]*>.*?</ref>", "", raw_h, flags=re.IGNORECASE | re.DOTALL)
         clean_h = re.sub(r"\{\{sic\|[^}|]+\|([^}]+)\}\}", r"\1", clean_h, flags=re.IGNORECASE)
         clean_h = re.sub(r"\s+", " ", clean_h).strip()
         if not clean_h:
@@ -1084,8 +1414,10 @@ def scan_correspondence_queue(wt_map: dict[str, str], ordered_titles: list[str] 
                 elif len(mh.group(1)) == 3:
                     h3_cnt += 1
 
-        # Dry-run date counter on current text
-        _, _, d_counts = convert_letter_dates_to_h3(t, wt)
+        # Dry-run date & symbol-footnote counters on current text
+        sym_wt, _, _ = migrate_page_symbol_footnotes(t, wt)
+        ast_fn_cnt = max(0, len(_REF_OPEN_RE.findall(sym_wt)) - len(_REF_OPEN_RE.findall(wt)))
+        _, _, d_counts = convert_letter_dates_to_h3(t, sym_wt)
         norm_wt, _ = normalize_top_section_heading(t, wt)
         _, open_notes = insert_missing_opening_page_tag(t, norm_wt)
         refs_cnt = len(_REF_OPEN_RE.findall(wt))
@@ -1103,6 +1435,7 @@ def scan_correspondence_queue(wt_map: dict[str, str], ordered_titles: list[str] 
             "h2": h2_cnt,
             "h3": h3_cnt,
             "sup": len(sups),
+            "ast_fn": ast_fn_cnt,
             "Cross-Page sup": len(cross_sups),
             "hr": len(hr_blocks),
             "ref": refs_cnt,
@@ -1149,12 +1482,19 @@ def transform_correspondence_queue(
         notes: list[str] = list(unscramble_notes.get(title, []))
         warnings: list[str] = []
 
+        if enable_headings:
+            curr, rh_notes = strip_docai_running_heads(title, curr)
+            notes.extend(rh_notes)
+
         if enable_footnotes:
             curr, fn_notes, fn_warns = migrate_footnotes_to_refs(
                 title, curr, volume_pool=volume_pool, all_volume_sups=all_volume_sups
             )
             notes.extend(fn_notes)
             warnings.extend(fn_warns)
+            curr, sym_notes, sym_warns = migrate_page_symbol_footnotes(title, curr)
+            notes.extend(sym_notes)
+            warnings.extend(sym_warns)
 
         if enable_headings:
             curr, top_notes = normalize_top_section_heading(title, curr)
