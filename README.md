@@ -133,12 +133,16 @@ dashboard/
 │   ├── 11_book_image_extractor.py       # Extract images from book files
 │   ├── 12_manual_trim_or_swap.py        # Manually trim pages or swap images
 │   ├── 13_file_description_updater.py   # Update metadata/descriptions for uploaded files
-│   └── 14_image_annotation.py           # Annotate extracted images
+│   ├── 14_image_annotation.py           # Annotate extracted images
+│   ├── 20_compilation_cleaner.py        # Compilation cleaner & citation normalizer
+│   └── 21_correspondence_structurer.py  # Standardize correspondence === dates === & <ref> footnotes
 ├── src/                                 # Core logic modules
 │   ├── batch_worker.py                  # Background job processing logic
 │   ├── calibration.py                   # Configuration and calibration logic
 │   ├── chapter_importer.py              # Chapter import logic
+│   ├── compilation_cleaner.py           # Compilation defect scanner & Tier 1/2 patcher
 │   ├── config.py                        # Paths and settings
+│   ├── correspondence_structurer.py     # Correspondence heading, <ref> & page continuity engine
 │   ├── crawler.py                       # File scanner
 │   ├── database.py                      # SQLAlchemy schema
 │   ├── evaluator.py                     # AI evaluation integration
